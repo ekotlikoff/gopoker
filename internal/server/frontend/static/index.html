@@ -301,6 +301,24 @@
             white-space: nowrap;
         }
 
+        .blind-timer-pill {
+            background: rgba(59, 130, 246, 0.22);
+            color: #bfdbfe;
+            border: 1px solid rgba(147, 197, 253, 0.45);
+            padding: 1px 8px;
+            border-radius: 999px;
+            font-weight: 700;
+            font-size: 12px;
+            white-space: nowrap;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .blind-timer-pill.soon {
+            background: rgba(245, 158, 11, 0.28);
+            color: #fde68a;
+            border-color: rgba(251, 191, 36, 0.65);
+        }
+
         #table_controls {
             display: flex;
             gap: 6px;
@@ -429,7 +447,15 @@
         .chip-stack-canvas {
             position: relative;
             min-width: 32px;
-            height: 44px;
+            height: 48px;
+        }
+
+        .chip-stack-col {
+            position: absolute;
+            bottom: 0;
+            width: 28px;
+            height: 48px;
+            pointer-events: none;
         }
 
         .chip-sprite {
@@ -1118,6 +1144,17 @@
                         </select>
                     </div>
                     <div class="settings-field">
+                        <label for="blind_increase_select">Blind Escalation (doubles)</label>
+                        <select id="blind_increase_select">
+                            <option value="0" selected>Off (Cash Game)</option>
+                            <option value="5">Every 5 minutes</option>
+                            <option value="10">Every 10 minutes</option>
+                            <option value="15">Every 15 minutes</option>
+                            <option value="20">Every 20 minutes</option>
+                            <option value="30">Every 30 minutes</option>
+                        </select>
+                    </div>
+                    <div class="settings-field" style="grid-column: 1 / -1;">
                         <label for="table_password_input">Table Password (optional)</label>
                         <input type="password" id="table_password_input" placeholder="Leave blank for open table" maxlength="64" autocomplete="new-password" />
                     </div>
@@ -1144,6 +1181,7 @@
         <div id="table_top_bar">
             <div id="table_info_bar">
                 <span id="table_info_text"></span>
+                <span id="blind_timer_badge" class="blind-timer-pill hidden" title="Time until blinds double"></span>
                 <span id="my_stack_badge" class="my-stack-pill hidden"></span>
                 <span id="table_paused_badge" class="hidden">PAUSED</span>
             </div>
@@ -1157,6 +1195,7 @@
                 <button id="unpause_game_button" class="primary-btn hidden">Resume</button>
                 <button id="stand_button" class="hidden">Stand</button>
                 <button id="cancel_stand_button" class="gold-btn hidden">Cancel Stand</button>
+                <button id="mute_sound_button" title="Toggle Sound Effects">Sound</button>
                 <button id="toggle_log_button">Log</button>
                 <button id="leave_table_button">Leave</button>
             </div>
@@ -1303,6 +1342,21 @@
                 <div class="modal-row">
                     <input type="number" id="host_big_blind_input" min="2" max="10000" step="2" value="20" />
                     <button id="host_update_blinds_button" class="primary-btn">Update</button>
+                </div>
+            </div>
+
+            <div class="modal-section">
+                <label for="host_blind_schedule_select">Blind Escalation Schedule (doubles)</label>
+                <div class="modal-row">
+                    <select id="host_blind_schedule_select">
+                        <option value="0">Off (Cash Game)</option>
+                        <option value="5">Every 5 minutes</option>
+                        <option value="10">Every 10 minutes</option>
+                        <option value="15">Every 15 minutes</option>
+                        <option value="20">Every 20 minutes</option>
+                        <option value="30">Every 30 minutes</option>
+                    </select>
+                    <button id="host_update_schedule_button" class="primary-btn">Set</button>
                 </div>
             </div>
 

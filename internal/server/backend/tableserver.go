@@ -49,8 +49,11 @@ const (
 	ToggleRebuy
 	// ShowCards lets a player voluntarily reveal their hole cards during an all-in runout or after the hand ends.
 	ShowCards
+	// UpdateBlindSchedule lets the table leader enable, adjust, or disable automatic blind escalation.
+	UpdateBlindSchedule
 
 	defaultBigBlind         = 20
+	maxBigBlind             = 10000
 	defaultStartingChips    = 2000
 	defaultTimeToBet        = time.Second * 30
 	defaultTimeBetweenHands = time.Second * 5
@@ -59,6 +62,7 @@ const (
 	defaultTimeBetweenDeals = time.Millisecond * 850
 	allInTimeBetweenDeals   = time.Second * 2
 	maxConcurrentTables     = 10
+	maxConsecutiveTimeouts  = 2
 )
 
 // Various types of updates that can be sent to a client.
@@ -91,20 +95,26 @@ type (
 	}
 	// TableConfig defines the TableServer's opinion of how a given Table should be run.
 	TableConfig struct {
-		TimeToBet        time.Duration
-		NoTimer          bool
-		TimeBetweenHands time.Duration
-		TimeBetweenDeals time.Duration
-		ModelConfig      model.TableConfig
+		TimeToBet             time.Duration
+		NoTimer               bool
+		TimeBetweenHands      time.Duration
+		TimeBetweenDeals      time.Duration
+		BlindIncreaseInterval time.Duration `json:",omitempty"`
+		ModelConfig           model.TableConfig
 	}
 	// StateUpdate is an update to the table's state, for things that don't happen immediately or based
 	// on a clear user action.
 	// For example: folks looking to stand start standing after a hand, the table stops playing due to
-	// too few players, or leadership transfers to a new admin.
+	// too few players, leadership transfers to a new admin, AFK auto-stand, or blind escalation.
 	StateUpdate struct {
-		PlayStopped bool
-		NowStanding []string
-		NewAdmin    string `json:",omitempty"`
+		PlayStopped         bool
+		NowStanding         []string
+		NewAdmin            string        `json:",omitempty"`
+		AutoStood           string        `json:",omitempty"`
+		AutoStoodSeat       int           `json:",omitempty"`
+		BlindLevel          int           `json:",omitempty"`
+		NewBigBlind         int           `json:",omitempty"`
+		NextBlindIncreaseIn time.Duration `json:",omitempty"`
 	}
 	// PlayerUpdateType is the type of table update sent to a client.
 	PlayerUpdateType int
@@ -116,6 +126,10 @@ type (
 		Hole []poker.Card
 		// BigBlind is the big blind for the current hand.
 		BigBlind int
+		// BlindLevel is the current tournament blind level (when escalation is enabled).
+		BlindLevel int `json:",omitempty"`
+		// NextBlindIncreaseIn is the remaining time until the next scheduled blind doubling.
+		NextBlindIncreaseIn time.Duration `json:",omitempty"`
 		// Dealer is the new hand's dealer.
 		Dealer string
 		// Board is the new set of community cards corresponding to a deal update.
@@ -188,42 +202,48 @@ type (
 	}
 	// SerializableTable is a serializable version of the table that contains information clients need.
 	SerializableTable struct {
-		Name          string
-		TableConfig   TableConfig
-		AdminName     string
-		Table         model.SerializableTable
-		Playing       bool
-		Paused        bool
-		CurrentBetter string               `json:",omitempty"`
-		CurrentSeat   int                  `json:",omitempty"`
-		TimeRemaining time.Duration        `json:",omitempty"`
-		TimeElapsed   time.Duration        `json:",omitempty"`
-		NoTimer       bool                 `json:",omitempty"`
-		RevealedHands map[int][]poker.Card `json:",omitempty"`
+		Name                string
+		TableConfig         TableConfig
+		AdminName           string
+		Table               model.SerializableTable
+		Playing             bool
+		Paused              bool
+		CurrentBetter       string               `json:",omitempty"`
+		CurrentSeat         int                  `json:",omitempty"`
+		TimeRemaining       time.Duration        `json:",omitempty"`
+		TimeElapsed         time.Duration        `json:",omitempty"`
+		NoTimer             bool                 `json:",omitempty"`
+		RevealedHands       map[int][]poker.Card `json:",omitempty"`
+		BlindLevel          int                  `json:",omitempty"`
+		NextBlindIncreaseIn time.Duration        `json:",omitempty"`
 	}
 	// Table is an instance of an ongoing game the TableServer is hosting.
 	Table struct {
-		name            string
-		tableConfig     TableConfig
-		adminName       string
-		hasPassword     bool
-		passwordHash    [32]byte
-		mutex           sync.Mutex
-		table           *model.Table
-		clock           clock
-		playing         bool
-		pauseChan       chan TableAction
-		unpauseChan     chan TableAction
-		paused          bool
-		players         map[string]*Player
-		activeBetter    string
-		activeSeat      int
-		activeRemaining time.Duration
-		activeElapsed   time.Duration
-		activeStart     time.Time
-		handHoles       map[string]seatHole
-		shownSeats      map[int][]poker.Card
-		inShowWindow    bool
+		name                string
+		tableConfig         TableConfig
+		adminName           string
+		hasPassword         bool
+		passwordHash        [32]byte
+		mutex               sync.Mutex
+		table               *model.Table
+		clock               clock
+		playing             bool
+		pauseChan           chan TableAction
+		unpauseChan         chan TableAction
+		paused              bool
+		players             map[string]*Player
+		activeBetter        string
+		activeSeat          int
+		activeRemaining     time.Duration
+		activeElapsed       time.Duration
+		activeStart         time.Time
+		handHoles           map[string]seatHole
+		shownSeats          map[int][]poker.Card
+		inShowWindow        bool
+		consecutiveTimeouts map[string]int
+		blindLevel          int
+		blindLevelElapsed   time.Duration
+		blindLevelStart     time.Time
 	}
 	// TableServer is the server that orchestrates one or more ongoing Tables.
 	TableServer struct {
@@ -380,10 +400,11 @@ func (ts *TableServer) newTable(name string, config TableConfig, creator string,
 	tbl := &Table{
 		name: name, table: model.NewTableWithConfig(config.ModelConfig),
 		adminName: creator, tableConfig: config,
-		pauseChan:   make(chan TableAction),
-		unpauseChan: make(chan TableAction),
-		players:     make(map[string]*Player),
-		clock:       ts.clock,
+		pauseChan:           make(chan TableAction),
+		unpauseChan:         make(chan TableAction),
+		players:             make(map[string]*Player),
+		consecutiveTimeouts: make(map[string]int),
+		clock:               ts.clock,
 	}
 	if password != "" {
 		tbl.hasPassword = true
@@ -556,6 +577,7 @@ func (ts *TableServer) Serve() {
 
 					table.mutex.Lock()
 					table.players[p.playerModel.Name] = p
+					delete(table.consecutiveTimeouts, p.playerModel.Name)
 					table.mutex.Unlock()
 
 					a.PlayerName = p.playerModel.Name
@@ -781,6 +803,7 @@ func (ts *TableServer) Serve() {
 				err = errors.New("player is not at a table")
 			} else {
 				a.player.CancelStand()
+				t.resetTimeout(a.player.GetName())
 				a.Seat = a.player.GetSeat()
 				a.PlayerName = a.player.GetName()
 				t.sendPlayerUpdates(newTableUpdate(a))
@@ -818,6 +841,20 @@ func (ts *TableServer) Serve() {
 					a.Cards = cards
 					table.sendPlayerUpdates(newTableUpdate(a))
 				}
+			}
+			ts.mutex.Unlock()
+		case UpdateBlindSchedule:
+			ts.mutex.Lock()
+			table, ok := ts.tables[a.TableName]
+			if !ok {
+				err = fmt.Errorf("table %q not found", a.TableName)
+			} else if table.getAdminName() != a.player.GetName() {
+				err = errors.New("only the table leader can change the blind schedule")
+			} else if a.Amount < 0 || a.Amount > 120 {
+				err = errors.New("blind schedule must be 0 (off) or between 1 and 120 minutes")
+			} else {
+				table.setBlindIncreaseInterval(time.Duration(a.Amount) * time.Minute)
+				table.sendPlayerUpdates(newTableUpdate(a))
 			}
 			ts.mutex.Unlock()
 		case Refresh:
@@ -1123,6 +1160,143 @@ func (t *Table) handleShowCards(p *Player) (int, []poker.Card, error) {
 	return -1, nil, errors.New("you can only show cards during an all-in runout or right after a hand")
 }
 
+func (t *Table) recordTimeout(name string) int {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	if t.consecutiveTimeouts == nil {
+		t.consecutiveTimeouts = make(map[string]int)
+	}
+	t.consecutiveTimeouts[name]++
+	return t.consecutiveTimeouts[name]
+}
+
+func (t *Table) resetTimeout(name string) {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	delete(t.consecutiveTimeouts, name)
+}
+
+func (t *Table) clearAllTimeouts() {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	t.consecutiveTimeouts = make(map[string]int)
+}
+
+func (t *Table) startBlindClock() {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	if t.tableConfig.BlindIncreaseInterval > 0 {
+		t.blindLevel = 1
+		t.blindLevelElapsed = 0
+		t.blindLevelStart = t.clock.now()
+	} else {
+		t.blindLevel = 0
+		t.blindLevelElapsed = 0
+		t.blindLevelStart = time.Time{}
+	}
+}
+
+func (t *Table) stopBlindClock() {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	t.blindLevel = 0
+	t.blindLevelElapsed = 0
+	t.blindLevelStart = time.Time{}
+}
+
+func (t *Table) setBlindIncreaseInterval(d time.Duration) {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	t.tableConfig.BlindIncreaseInterval = d
+	t.blindLevelElapsed = 0
+	if d > 0 && t.playing {
+		if t.blindLevel == 0 {
+			t.blindLevel = 1
+		}
+		if !t.paused {
+			t.blindLevelStart = t.clock.now()
+		} else {
+			t.blindLevelStart = time.Time{}
+		}
+	} else {
+		t.blindLevel = 0
+		t.blindLevelStart = time.Time{}
+	}
+}
+
+func (t *Table) nextBlindIncreaseInLocked() time.Duration {
+	interval := t.tableConfig.BlindIncreaseInterval
+	if !t.playing || interval <= 0 {
+		return 0
+	}
+	elapsed := t.blindLevelElapsed
+	if !t.paused && !t.blindLevelStart.IsZero() {
+		elapsed += t.clock.now().Sub(t.blindLevelStart)
+	}
+	rem := interval - elapsed
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+func (t *Table) blindClockSnapshot() (int, time.Duration) {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	return t.blindLevel, t.nextBlindIncreaseInLocked()
+}
+
+func (t *Table) maybeEscalateBlinds() (newBB int, level int, nextIn time.Duration, escalated bool) {
+	t.mutex.Lock()
+	interval := t.tableConfig.BlindIncreaseInterval
+	if interval <= 0 {
+		t.mutex.Unlock()
+		return 0, 0, 0, false
+	}
+	now := t.clock.now()
+	if t.blindLevelStart.IsZero() {
+		t.blindLevelStart = now
+	}
+	if t.blindLevel == 0 {
+		t.blindLevel = 1
+	}
+	elapsed := t.blindLevelElapsed + now.Sub(t.blindLevelStart)
+	if elapsed < interval {
+		rem := interval - elapsed
+		lvl := t.blindLevel
+		t.mutex.Unlock()
+		return 0, lvl, rem, false
+	}
+	steps := int(elapsed / interval)
+	t.blindLevelElapsed = elapsed - time.Duration(steps)*interval
+	t.blindLevelStart = now
+	t.blindLevel += steps
+	bb := t.tableConfig.ModelConfig.MinBet
+	if bb < 2 {
+		bb = defaultBigBlind
+	}
+	for i := 0; i < steps; i++ {
+		if bb >= maxBigBlind {
+			bb = maxBigBlind
+			break
+		}
+		bb *= 2
+		if bb > maxBigBlind {
+			bb = maxBigBlind
+		}
+	}
+	if bb%2 != 0 {
+		bb++
+	}
+	t.tableConfig.ModelConfig.MinBet = bb
+	level = t.blindLevel
+	nextIn = interval - t.blindLevelElapsed
+	t.mutex.Unlock()
+
+	_ = t.table.UpdateMinBet(bb)
+	return bb, level, nextIn, true
+}
+
 // SerializableTable creates a serializable version of the table state for a player, with only the information that player needs.
 func (t *Table) SerializableTable(p *Player) SerializableTable {
 	t.mutex.Lock()
@@ -1135,19 +1309,22 @@ func (t *Table) SerializableTable(p *Player) SerializableTable {
 		}
 	}
 	revealed := t.revealedHandsLocked()
+	nextBlindIn := t.nextBlindIncreaseInLocked()
 	return SerializableTable{
-		Name:          t.name,
-		TableConfig:   t.tableConfig,
-		AdminName:     t.adminName,
-		Table:         t.table.SerializableTable(p.playerModel.Name),
-		Playing:       t.playing,
-		Paused:        t.paused,
-		CurrentBetter: t.activeBetter,
-		CurrentSeat:   t.activeSeat,
-		TimeRemaining: t.activeRemaining,
-		TimeElapsed:   elapsed,
-		NoTimer:       t.tableConfig.NoTimer,
-		RevealedHands: revealed,
+		Name:                t.name,
+		TableConfig:         t.tableConfig,
+		AdminName:           t.adminName,
+		Table:               t.table.SerializableTable(p.playerModel.Name),
+		Playing:             t.playing,
+		Paused:              t.paused,
+		CurrentBetter:       t.activeBetter,
+		CurrentSeat:         t.activeSeat,
+		TimeRemaining:       t.activeRemaining,
+		TimeElapsed:         elapsed,
+		NoTimer:             t.tableConfig.NoTimer,
+		RevealedHands:       revealed,
+		BlindLevel:          t.blindLevel,
+		NextBlindIncreaseIn: nextBlindIn,
 	}
 }
 
@@ -1320,8 +1497,24 @@ func (ts *TableServer) serveTable(t *Table) error {
 		return errors.New("play: table already playing")
 	}
 	t.setPlaying(true)
+	t.clearAllTimeouts()
+	t.startBlindClock()
+	defer func() {
+		t.stopBlindClock()
+		t.clearAllTimeouts()
+	}()
 	for {
 		t.handlePause()
+		if newBB, level, nextIn, escalated := t.maybeEscalateBlinds(); escalated {
+			t.sendPlayerUpdates(&PlayerUpdate{
+				Type: StateUpdateT,
+				StateUpdate: StateUpdate{
+					BlindLevel:          level,
+					NewBigBlind:         newBB,
+					NextBlindIncreaseIn: nextIn,
+				},
+			})
+		}
 		if err := t.table.NewHand(); err != nil {
 			t.sendPlayerUpdates(newStateUpdate(true, nil))
 			t.setPlaying(false)
@@ -1398,11 +1591,23 @@ func (t *Table) updatePaused(p bool, a TableAction) {
 	}
 	t.mutex.Lock()
 	t.paused = p
+	if p {
+		if !t.blindLevelStart.IsZero() {
+			t.blindLevelElapsed += t.clock.now().Sub(t.blindLevelStart)
+			t.blindLevelStart = time.Time{}
+		}
+	} else if t.playing && t.tableConfig.BlindIncreaseInterval > 0 {
+		t.blindLevelStart = t.clock.now()
+	}
+	nextBlindIn := t.nextBlindIncreaseInLocked()
+	blindLevel := t.blindLevel
 	t.mutex.Unlock()
 	t.sendPlayerUpdates(
 		&PlayerUpdate{
-			Type:        TableUpdateT,
-			TableAction: ta,
+			Type:                TableUpdateT,
+			TableAction:         ta,
+			BlindLevel:          blindLevel,
+			NextBlindIncreaseIn: nextBlindIn,
 		})
 }
 
@@ -1435,20 +1640,23 @@ func (t *Table) sendNewHandUpdates(bb int, d string) {
 	pot := t.Hand().Pot.Clone()
 	activeSeats := t.table.ActiveSeats()
 	currentBet := t.table.CurrentBet()
+	blindLevel, nextBlindIn := t.blindClockSnapshot()
 	var wg sync.WaitGroup
 	for _, p := range players {
 		hole := append([]poker.Card(nil), p.playerModel.Hole...)
 		p.sendPlayerUpdate(
 			&PlayerUpdate{
-				Type:         NewHandUpdateT,
-				Hole:         hole,
-				BigBlind:     bb,
-				Dealer:       d,
-				CurrentBet:   currentBet,
-				CurrentBets:  bets,
-				CurrentFunds: funds,
-				Pot:          pot.Clone(),
-				ActiveSeats:  append([]int(nil), activeSeats...),
+				Type:                NewHandUpdateT,
+				Hole:                hole,
+				BigBlind:            bb,
+				BlindLevel:          blindLevel,
+				NextBlindIncreaseIn: nextBlindIn,
+				Dealer:              d,
+				CurrentBet:          currentBet,
+				CurrentBets:         bets,
+				CurrentFunds:        funds,
+				Pot:                 pot.Clone(),
+				ActiveSeats:         append([]int(nil), activeSeats...),
 			}, t.clock, &wg)
 	}
 	wg.Wait()
@@ -1576,11 +1784,26 @@ func (t *Table) listenForPlayerActions() {
 				t.sendPlayerUpdates(t.newRoundUpdate(model.RoundAction{ActionType: model.Fold}, player, t.table.RoundDone(), t.table.Hand.RoundEndedWithFold, t.table.Hand.HandDone))
 				break
 			}
-			a, elapsed := getPlayerAction(timeRemaining, elapsedTime, client, t)
+			a, elapsed, timedOut := getPlayerAction(timeRemaining, elapsedTime, client, t)
 			err := t.table.HandlePlayerAction(player, a, false)
 			elapsedTime = elapsed
 			if err == nil {
 				t.sendPlayerUpdates(t.newRoundUpdate(a, player, t.table.RoundDone(), t.table.Hand.RoundEndedWithFold, t.table.Hand.HandDone))
+				if timedOut {
+					if t.recordTimeout(player.Name) >= maxConsecutiveTimeouts {
+						t.resetTimeout(player.Name)
+						client.StandUp()
+						t.sendPlayerUpdates(&PlayerUpdate{
+							Type: StateUpdateT,
+							StateUpdate: StateUpdate{
+								AutoStood:     player.Name,
+								AutoStoodSeat: player.SeatIndex,
+							},
+						})
+					}
+				} else {
+					t.resetTimeout(player.Name)
+				}
 				success = true
 			} else {
 				log.Println(err)
@@ -1628,8 +1851,8 @@ func (p *Player) sendPlayerUpdate(u *PlayerUpdate, c clock, wg *sync.WaitGroup) 
 	}(p)
 }
 
-// Returns the selected player action and the elapsed time (not counting any pause)
-func getPlayerAction(timeRemaining, elapsedTime time.Duration, player *Player, t *Table) (model.RoundAction, time.Duration) {
+// Returns the selected player action, elapsed time (not counting any pause), and whether the turn timed out.
+func getPlayerAction(timeRemaining, elapsedTime time.Duration, player *Player, t *Table) (model.RoundAction, time.Duration, bool) {
 	log.Println("Waiting for action from", player.GetName())
 	defer t.clearActiveTurn()
 	action := model.RoundAction{ActionType: model.Fold}
@@ -1652,10 +1875,10 @@ func getPlayerAction(timeRemaining, elapsedTime time.Duration, player *Player, t
 			n = t.clock.now()
 		case action = <-player.requestChan:
 			action = t.sanitizeAction(action, player)
-			return action, elapsedTime + t.clock.now().Sub(n)
+			return action, elapsedTime + t.clock.now().Sub(n), false
 		case <-afterChan:
 			log.Println(player.GetName(), "timed out, folding")
-			return action, timeRemaining
+			return action, timeRemaining, true
 		}
 	}
 }
@@ -1746,6 +1969,8 @@ func (t TableActionType) String() string {
 		return "ToggleRebuy"
 	case ShowCards:
 		return "ShowCards"
+	case UpdateBlindSchedule:
+		return "UpdateBlindSchedule"
 	default:
 		return "Unknown"
 	}

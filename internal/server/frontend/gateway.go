@@ -378,12 +378,13 @@ func (gw *Gateway) login(w http.ResponseWriter, r *http.Request) {
 func (gw *Gateway) createTable(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req struct {
-		Name             string `json:"name"`
-		BigBlind         int    `json:"big_blind"`
-		StartingChips    int    `json:"starting_chips"`
-		TimeToBetSeconds *int   `json:"time_to_bet_seconds"`
-		AllowRebuy       *bool  `json:"allow_rebuy"`
-		Password         string `json:"password"`
+		Name                 string `json:"name"`
+		BigBlind             int    `json:"big_blind"`
+		StartingChips        int    `json:"starting_chips"`
+		TimeToBetSeconds     *int   `json:"time_to_bet_seconds"`
+		BlindIncreaseMinutes *int   `json:"blind_increase_minutes"`
+		AllowRebuy           *bool  `json:"allow_rebuy"`
+		Password             string `json:"password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -436,6 +437,14 @@ func (gw *Gateway) createTable(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Turn timer must be 0 (no timer) or between 10 and 120 seconds", http.StatusBadRequest)
 			return
 		}
+	}
+	if req.BlindIncreaseMinutes != nil {
+		mins := *req.BlindIncreaseMinutes
+		if mins < 0 || mins > 120 {
+			http.Error(w, "Blind increase interval must be 0 (off) or between 1 and 120 minutes", http.StatusBadRequest)
+			return
+		}
+		cfg.BlindIncreaseInterval = time.Duration(mins) * time.Minute
 	}
 	if req.AllowRebuy != nil {
 		cfg.ModelConfig.AllowRebuy = *req.AllowRebuy
@@ -801,7 +810,8 @@ func isAllowedWSTableAction(t tableserver.TableActionType) bool {
 		tableserver.Rebuy,
 		tableserver.CancelStand,
 		tableserver.ToggleRebuy,
-		tableserver.ShowCards:
+		tableserver.ShowCards,
+		tableserver.UpdateBlindSchedule:
 		return true
 	default:
 		return false

@@ -1236,3 +1236,92 @@ func TestFoldWinOptionalShowCards(t *testing.T) {
 	srv.Close()
 }
 
+func TestBlindScheduleCreateAndHostUpdate(t *testing.T) {
+	_, srv := newTestGateway(t)
+
+	hostCookie := loginTestUser(t, srv, "SchedHost")
+	guestCookie := loginTestUser(t, srv, "SchedGuest")
+
+	createReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/poker/tables",
+		strings.NewReader(`{"name":"BlindSchedRoom","big_blind":20,"starting_chips":2000,"blind_increase_minutes":10}`))
+	createReq.AddCookie(hostCookie)
+	createResp, err := http.DefaultClient.Do(createReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", createResp.StatusCode)
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/poker/ws?table=BlindSchedRoom"
+	dial := func(cookie *http.Cookie) (*websocket.Conn, ServerToPlayer) {
+		hdr := http.Header{}
+		hdr.Add("Cookie", cookie.Name+"="+cookie.Value)
+		hdr.Set("Origin", srv.URL)
+		c, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+		if err != nil {
+			t.Fatalf("WS dial failed: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		var initMsg ServerToPlayer
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if err := c.ReadJSON(&initMsg); err != nil {
+			t.Fatalf("initial FullUpdate read failed: %v", err)
+		}
+		return c, initMsg
+	}
+
+	waitFor := func(ws *websocket.Conn, desc string, pred func(ServerToPlayer) bool) ServerToPlayer {
+		deadline := time.Now().Add(4 * time.Second)
+		for {
+			_ = ws.SetReadDeadline(deadline)
+			var msg ServerToPlayer
+			if err := ws.ReadJSON(&msg); err != nil {
+				t.Fatalf("timed out waiting for %s: %v", desc, err)
+			}
+			if pred(msg) {
+				return msg
+			}
+		}
+	}
+
+	hostWS, initHost := dial(hostCookie)
+	if initHost.PlayerUpdate.Table.TableConfig.BlindIncreaseInterval != 10*time.Minute {
+		t.Fatalf("expected 10m BlindIncreaseInterval in FullUpdate, got %v",
+			initHost.PlayerUpdate.Table.TableConfig.BlindIncreaseInterval)
+	}
+	guestWS, _ := dial(guestCookie)
+
+	// Non-host cannot update blind schedule.
+	_ = guestWS.WriteJSON(PlayerRequest{
+		Type:        TableActionT,
+		TableAction: tableserver.TableAction{TableActionType: tableserver.UpdateBlindSchedule, Amount: 5},
+	})
+	nonHostErr := waitFor(guestWS, "non-host UpdateBlindSchedule error", func(m ServerToPlayer) bool {
+		return m.Type == TableActionResponseT && m.TableActionResponse.TableAction.TableActionType == tableserver.UpdateBlindSchedule
+	})
+	if nonHostErr.TableActionResponse.Err == "" {
+		t.Fatal("expected error when non-host attempts UpdateBlindSchedule")
+	}
+
+	// Host updates blind schedule to 15 minutes -> guest receives broadcast.
+	_ = hostWS.WriteJSON(PlayerRequest{
+		Type:        TableActionT,
+		TableAction: tableserver.TableAction{TableActionType: tableserver.UpdateBlindSchedule, Amount: 15},
+	})
+	schedUpd := waitFor(guestWS, "UpdateBlindSchedule=15 broadcast", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil &&
+			m.PlayerUpdate.Type == tableserver.TableUpdateT &&
+			m.PlayerUpdate.TableAction.TableActionType == tableserver.UpdateBlindSchedule
+	})
+	if schedUpd.PlayerUpdate.TableAction.Amount != 15 {
+		t.Fatalf("expected Amount=15, got %d", schedUpd.PlayerUpdate.TableAction.Amount)
+	}
+
+	_ = hostWS.Close()
+	_ = guestWS.Close()
+	srv.Close()
+}
+
+
