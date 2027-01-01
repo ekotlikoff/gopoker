@@ -446,15 +446,13 @@
 
         .chip-stack-canvas {
             position: relative;
-            min-width: 32px;
-            height: 48px;
+            min-width: 28px;
+            min-height: 28px;
         }
 
         .chip-stack-col {
             position: absolute;
-            bottom: 0;
             width: 28px;
-            height: 48px;
             pointer-events: none;
         }
 
@@ -1374,6 +1372,14 @@
                     <select id="host_kick_select"></select>
                     <button id="host_kick_button" class="danger-btn">Kick</button>
                 </div>
+            </div>
+
+            <div class="modal-section">
+                <label>Export Chip Counts (for Payouts)</label>
+                <div class="modal-row">
+                    <button id="host_copy_csv_button" class="secondary-btn" style="flex: 1;">Copy Chip Counts (CSV)</button>
+                </div>
+                <div id="host_csv_status" class="modal-hint hidden" style="color: #166534;">Copied CSV to clipboard!</div>
             </div>
         </div>
     </div>
