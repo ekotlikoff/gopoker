@@ -93,6 +93,7 @@ type Client struct {
 	soundMuted         bool
 	urgentTickPlayed   bool
 	handGen            int
+	betAnimGen         [model.MaxTableSize]int
 	sweepingToPot      bool
 	pendingPot         *model.Pot
 	betSlider          js.Value
@@ -1426,6 +1427,10 @@ func (c *Client) animateHandWinners(winners []model.Winner, currentFunds []int, 
 
 	potDiv := c.document.Call("getElementById", "pot")
 	potSeenSoFar := make(map[int]int)
+	potRemaining := make(map[int]int)
+	for _, w := range payouts {
+		potRemaining[w.PotIndex] += w.Winnings
+	}
 
 	// Process payouts strictly one at a time, starting with the biggest pot winner.
 	var runPayout func(idx int)
@@ -1443,14 +1448,15 @@ func (c *Client) animateHandWinners(winners []model.Winner, currentFunds []int, 
 
 		w := payouts[idx]
 		potSeenSoFar[w.PotIndex]++
-		isSplit := potWinnerCount[w.PotIndex] > 1
 		isLastForPot := potSeenSoFar[w.PotIndex] >= potWinnerCount[w.PotIndex]
-
-		targetSeatEl := c.document.Call("getElementById", fmt.Sprintf("seat_%d", w.Player.SeatIndex))
-		potEl := potDiv.Call("querySelector", fmt.Sprintf("[data-pot-index='%d']", w.PotIndex))
-		if potEl.IsNull() || potEl.IsUndefined() {
-			potEl = potDiv
+		remAfter := potRemaining[w.PotIndex] - w.Winnings
+		if remAfter < 0 {
+			remAfter = 0
 		}
+		potRemaining[w.PotIndex] = remAfter
+
+		subPotEl := potDiv.Call("querySelector", fmt.Sprintf("[data-pot-index='%d']", w.PotIndex))
+		foundSubPot := !subPotEl.IsNull() && !subPotEl.IsUndefined()
 
 		onPayoutArrived := func() {
 			if c.handGen != gen {
@@ -1468,13 +1474,13 @@ func (c *Client) animateHandWinners(winners []model.Winner, currentFunds []int, 
 					runPayout(idx + 1)
 					return nil
 				})
-				js.Global().Call("setTimeout", nextFn, 220)
+				js.Global().Call("setTimeout", nextFn, 240)
 			} else {
 				runPayout(idx + 1)
 			}
 		}
 
-		c.flyPayoutToSeat(w.Winnings, potEl, targetSeatEl, isSplit, isLastForPot, gen, onPayoutArrived)
+		c.flyPayoutToSeat(w.Winnings, remAfter, subPotEl, foundSubPot, potDiv, w.Player.SeatIndex, isLastForPot, gen, onPayoutArrived)
 	}
 
 	// If any uncollected bets remain on the felt (e.g. fold win), sweep them cleanly into the pot
@@ -1751,18 +1757,44 @@ func (c *Client) renderBets(currentBets []int, animateIncrease bool) int {
 		prev := c.currentBets[i]
 		c.currentBets[i] = bet
 		betDiv := c.document.Call("getElementById", fmt.Sprintf("player_bet_%d", i))
-		betDiv.Set("textContent", "")
-		betDiv.Get("style").Set("opacity", "1")
 		if bet <= 0 {
+			c.betAnimGen[i]++
+			betDiv.Set("textContent", "")
+			betDiv.Call("removeAttribute", "data-bet-amount")
+			betDiv.Get("style").Set("opacity", "1")
 			continue
 		}
-		c.renderChipStack(betDiv, bet)
 		if animateIncrease && bet > prev {
-			seatEl := c.document.Call("getElementById", fmt.Sprintf("seat_%d", i))
-			if c.slideBetFromSeatToDiv(seatEl, betDiv, gen) {
-				maxSlideMs = 240
+			c.betAnimGen[i]++
+			animGen := c.betAnimGen[i]
+			if prev > 0 {
+				// Keep the existing chips visibly sitting on the felt and slide only the added delta.
+				curAttr := betDiv.Call("getAttribute", "data-bet-amount")
+				if curAttr.IsNull() || curAttr.IsUndefined() || curAttr.String() != strconv.Itoa(prev) || betDiv.Get("childElementCount").Int() == 0 {
+					betDiv.Set("textContent", "")
+					c.renderChipStack(betDiv, prev)
+					betDiv.Call("setAttribute", "data-bet-amount", strconv.Itoa(prev))
+				}
+				betDiv.Get("style").Set("opacity", "1")
+				if c.slideAdditionalChipsToDiv(i, betDiv, bet-prev, bet, gen, animGen) {
+					maxSlideMs = 240
+					continue
+				}
+			} else {
+				betDiv.Set("textContent", "")
+				c.renderChipStack(betDiv, bet)
+				betDiv.Call("setAttribute", "data-bet-amount", strconv.Itoa(bet))
+				if c.slideBetFromSeatToDiv(i, betDiv, gen, animGen) {
+					maxSlideMs = 240
+					continue
+				}
 			}
 		}
+		c.betAnimGen[i]++
+		betDiv.Set("textContent", "")
+		c.renderChipStack(betDiv, bet)
+		betDiv.Call("setAttribute", "data-bet-amount", strconv.Itoa(bet))
+		betDiv.Get("style").Set("opacity", "1")
 	}
 	return maxSlideMs
 }
@@ -1974,14 +2006,71 @@ func (c *Client) snapshotClusterStacks(container js.Value) ([]stackSnap, float64
 	return snaps, cx, cy
 }
 
-// slideBetFromSeatToDiv slides the newly placed bet stacks in one crisp direct move
-// from seatEl to their exact rendered positions inside betDiv, keeping betDiv hidden until landing.
-func (c *Client) slideBetFromSeatToDiv(seatEl, betDiv js.Value, gen int) bool {
-	if seatEl.IsNull() || seatEl.IsUndefined() || betDiv.IsNull() || betDiv.IsUndefined() {
-		return false
+// seatChipPoint returns an interpolated point between seat i's center (fracToBet=0)
+// and its felt bet spot #player_bet_i (fracToBet=1). Using fracToBet=0.42 starts bets
+// cleanly from the rail edge in front of the player; fracToBet=1.0 lands won chips on
+// the green felt directly in front of the player without covering their name or cards.
+func (c *Client) seatChipPoint(seatIdx int, fracToBet float64) (float64, float64, bool) {
+	seatEl := c.document.Call("getElementById", fmt.Sprintf("seat_%d", seatIdx))
+	if seatEl.IsNull() || seatEl.IsUndefined() {
+		return 0, 0, false
 	}
 	seatRect := seatEl.Call("getBoundingClientRect")
 	if seatRect.Get("width").Float() <= 0 || seatRect.Get("height").Float() <= 0 {
+		return 0, 0, false
+	}
+	seatCX := seatRect.Get("left").Float() + seatRect.Get("width").Float()/2
+	seatCY := seatRect.Get("top").Float() + seatRect.Get("height").Float()/2
+
+	betEl := c.document.Call("getElementById", fmt.Sprintf("player_bet_%d", seatIdx))
+	if betEl.IsNull() || betEl.IsUndefined() {
+		return seatCX, seatCY, true
+	}
+	betRect := betEl.Call("getBoundingClientRect")
+	betCX := betRect.Get("left").Float() + betRect.Get("width").Float()/2
+	betCY := betRect.Get("top").Float() + betRect.Get("height").Float()/2
+	if betCX == 0 && betCY == 0 {
+		return seatCX, seatCY, true
+	}
+	return seatCX + (betCX-seatCX)*fracToBet, seatCY + (betCY-seatCY)*fracToBet, true
+}
+
+// buildSynthClusterSnaps builds detached stack elements for amount centered at (cx, cy).
+func (c *Client) buildSynthClusterSnaps(amount int, cx, cy float64) []stackSnap {
+	cluster := model.PlanChipCluster(amount, c.tableTotalChips())
+	if len(cluster.Stacks) == 0 {
+		return nil
+	}
+	originLeft := cx - float64(cluster.Width)/2
+	originBottom := cy + float64(cluster.Height)/2
+	snaps := make([]stackSnap, 0, len(cluster.Stacks))
+	for _, st := range cluster.Stacks {
+		colEl := c.buildChipStackCol(st.Colors)
+		colH := float64(28 + (len(st.Colors)-1)*3)
+		l := originLeft + float64(st.X)
+		t := originBottom - float64(st.Y) - colH
+		snaps = append(snaps, stackSnap{
+			cloneEl: colEl,
+			left:    l,
+			top:     t,
+			w:       28,
+			h:       colH,
+			relX:    (l + 14) - cx,
+			relY:    (t + colH/2) - cy,
+			zIndex:  st.Z,
+		})
+	}
+	return snaps
+}
+
+// slideBetFromSeatToDiv slides a fresh street bet (prev == 0) in one crisp direct move
+// from the player's rail edge to its exact rendered positions inside betDiv.
+func (c *Client) slideBetFromSeatToDiv(seatIdx int, betDiv js.Value, gen, animGen int) bool {
+	if betDiv.IsNull() || betDiv.IsUndefined() {
+		return false
+	}
+	fromCX, fromCY, ok := c.seatChipPoint(seatIdx, 0.42)
+	if !ok {
 		return false
 	}
 	snaps, _, _ := c.snapshotClusterStacks(betDiv)
@@ -1989,26 +2078,72 @@ func (c *Client) slideBetFromSeatToDiv(seatEl, betDiv js.Value, gen int) bool {
 		return false
 	}
 
-	seatCX := seatRect.Get("left").Float() + seatRect.Get("width").Float()/2
-	seatCY := seatRect.Get("top").Float() + seatRect.Get("height").Float()/2
-
 	betDiv.Get("style").Set("opacity", "0")
 	c.playChipSlide(len(snaps))
 
 	const slideDur = 240
 	for i, s := range snaps {
 		clone := s.srcEl.Call("cloneNode", true)
-		fromLeft := seatCX + s.relX - s.w/2
-		fromTop := seatCY + s.relY - s.h/2
+		fromLeft := fromCX + s.relX - s.w/2
+		fromTop := fromCY + s.relY - s.h/2
 		var cb func()
 		if i == len(snaps)-1 {
 			cb = func() {
-				if c.handGen == gen {
+				if c.handGen == gen && c.betAnimGen[seatIdx] == animGen {
 					betDiv.Get("style").Set("opacity", "1")
 				}
 			}
 		}
 		c.launchFlyingNodeTo(clone, fromLeft, fromTop, s.w, s.h, s.left, s.top, s.zIndex, slideDur, true, cb)
+	}
+	return true
+}
+
+// slideAdditionalChipsToDiv keeps the existing bet stack visibly sitting in betDiv
+// and slides only the added delta chips from the player's rail edge directly into
+// betDiv, merging betDiv to finalBet upon arrival.
+func (c *Client) slideAdditionalChipsToDiv(seatIdx int, betDiv js.Value, delta, finalBet, gen, animGen int) bool {
+	if delta <= 0 || betDiv.IsNull() || betDiv.IsUndefined() {
+		return false
+	}
+	fromCX, fromCY, ok := c.seatChipPoint(seatIdx, 0.42)
+	if !ok {
+		return false
+	}
+	targetEl := betDiv.Call("querySelector", ".chip-stack-canvas")
+	if targetEl.IsNull() || targetEl.IsUndefined() {
+		targetEl = betDiv
+	}
+	targetRect := targetEl.Call("getBoundingClientRect")
+	if targetRect.Get("width").Float() <= 0 || targetRect.Get("height").Float() <= 0 {
+		return false
+	}
+	toCX := targetRect.Get("left").Float() + targetRect.Get("width").Float()/2
+	toCY := targetRect.Get("top").Float() + targetRect.Get("height").Float()/2
+
+	snaps := c.buildSynthClusterSnaps(delta, fromCX, fromCY)
+	if len(snaps) == 0 {
+		return false
+	}
+
+	c.playChipSlide(len(snaps))
+
+	const slideDur = 240
+	for i, s := range snaps {
+		toLeft := toCX + s.relX - s.w/2
+		toTop := toCY + s.relY - s.h/2
+		var cb func()
+		if i == len(snaps)-1 {
+			cb = func() {
+				if c.handGen == gen && c.betAnimGen[seatIdx] == animGen {
+					betDiv.Set("textContent", "")
+					c.renderChipStack(betDiv, finalBet)
+					betDiv.Call("setAttribute", "data-bet-amount", strconv.Itoa(finalBet))
+					betDiv.Get("style").Set("opacity", "1")
+				}
+			}
+		}
+		c.launchFlyingNodeTo(s.cloneEl, s.left, s.top, s.w, s.h, toLeft, toTop, 20+s.zIndex, slideDur, true, cb)
 	}
 	return true
 }
@@ -2055,63 +2190,65 @@ func (c *Client) flyClusterDirectly(fromEl, toEl js.Value, durationMs int, playS
 	return true
 }
 
-// flyPayoutToSeat animates a single end-of-hand payout from potEl to targetSeatEl.
-// For big pots (5-7 stacks), it slides full stacks in two cohesive trips (e.g. 3 stacks first,
-// pause while the remaining 3 wait in the pot, then the other 3 slide directly into place to
-// complete the destination structure).
-func (c *Client) flyPayoutToSeat(winnings int, potEl, targetSeatEl js.Value, isSplit, isLastForPot bool, gen int, onDone func()) {
-	if targetSeatEl.IsNull() || targetSeatEl.IsUndefined() || potEl.IsNull() || potEl.IsUndefined() {
-		if onDone != nil {
-			onDone()
-		}
-		return
-	}
-	toRect := targetSeatEl.Call("getBoundingClientRect")
-	potRect := potEl.Call("getBoundingClientRect")
-	if toRect.Get("width").Float() <= 0 || potRect.Get("width").Float() <= 0 {
+// flyPayoutToSeat animates a single end-of-hand payout from its specific sub-pot element
+// to the felt directly in front of the winning seat (never overlapping nameplate/cards),
+// leaving all other sub-pots in #pot completely untouched and visible.
+// For big payouts (5-7 stacks), it slides full stacks in two cohesive trips (e.g. 3 stacks first,
+// pause while the remaining 3 wait in the sub-pot, then the other 3 slide directly into place).
+func (c *Client) flyPayoutToSeat(winnings, remAfter int, subPotEl js.Value, foundSubPot bool, potDiv js.Value, seatIdx int, isLastForPot bool, gen int, onDone func()) {
+	toCX, toCY, ok := c.seatChipPoint(seatIdx, 1.0)
+	if !ok {
 		if onDone != nil {
 			onDone()
 		}
 		return
 	}
 
-	toCX := toRect.Get("left").Float() + toRect.Get("width").Float()/2
-	toCY := toRect.Get("top").Float() + toRect.Get("height").Float()/2
+	anchorEl := potDiv
+	if foundSubPot {
+		anchorEl = subPotEl
+	}
+	if anchorEl.IsNull() || anchorEl.IsUndefined() {
+		if onDone != nil {
+			onDone()
+		}
+		return
+	}
+	anchorRect := anchorEl.Call("getBoundingClientRect")
+	if anchorRect.Get("width").Float() <= 0 || anchorRect.Get("height").Float() <= 0 {
+		if onDone != nil {
+			onDone()
+		}
+		return
+	}
 
 	var snaps []stackSnap
-	hideSourceStacks := !isSplit
-	if !isSplit {
-		snaps, _, _ = c.snapshotClusterStacks(potEl)
+	hideSourceStacks := false
+	if foundSubPot && isLastForPot {
+		snaps, _, _ = c.snapshotClusterStacks(subPotEl)
+		if len(snaps) > 0 {
+			hideSourceStacks = true
+		}
 	}
 	if len(snaps) == 0 {
-		// Split pot (or fallback): synthesize the winner's share cluster centered at potEl.
-		hideSourceStacks = false
-		cluster := model.PlanChipCluster(winnings, c.tableTotalChips())
-		if len(cluster.Stacks) == 0 {
+		// Split-pot partial share (more winners remain for this sub-pot) or fallback:
+		// synthesize the winner's share centered on this sub-pot without touching any other sub-pot.
+		canvasEl := anchorEl.Call("querySelector", ".chip-stack-canvas")
+		posRect := anchorRect
+		if !canvasEl.IsNull() && !canvasEl.IsUndefined() {
+			cr := canvasEl.Call("getBoundingClientRect")
+			if cr.Get("width").Float() > 0 && cr.Get("height").Float() > 0 {
+				posRect = cr
+			}
+		}
+		potCX := posRect.Get("left").Float() + posRect.Get("width").Float()/2
+		potCY := posRect.Get("top").Float() + posRect.Get("height").Float()/2
+		snaps = c.buildSynthClusterSnaps(winnings, potCX, potCY)
+		if len(snaps) == 0 {
 			if onDone != nil {
 				onDone()
 			}
 			return
-		}
-		potCX := potRect.Get("left").Float() + potRect.Get("width").Float()/2
-		potCY := potRect.Get("top").Float() + potRect.Get("height").Float()/2
-		originLeft := potCX - float64(cluster.Width)/2
-		originBottom := potCY + float64(cluster.Height)/2
-		for _, st := range cluster.Stacks {
-			colEl := c.buildChipStackCol(st.Colors)
-			colH := float64(28 + (len(st.Colors)-1)*3)
-			l := originLeft + float64(st.X)
-			t := originBottom - float64(st.Y) - colH
-			snaps = append(snaps, stackSnap{
-				cloneEl: colEl,
-				left:    l,
-				top:     t,
-				w:       28,
-				h:       colH,
-				relX:    (l + 14) - potCX,
-				relY:    (t + colH/2) - potCY,
-				zIndex:  st.Z,
-			})
 		}
 	}
 
@@ -2122,33 +2259,52 @@ func (c *Client) flyPayoutToSeat(winnings int, potEl, targetSeatEl js.Value, isS
 		return s.srcEl.Call("cloneNode", true)
 	}
 
-	hidePotPill := func() {
-		if isLastForPot {
-			pills := potEl.Call("querySelectorAll", ".chip-amount-pill")
-			for p := 0; p < pills.Length(); p++ {
-				pills.Index(p).Get("style").Set("opacity", "0")
-			}
-			if isSplit {
-				potEl.Get("style").Set("opacity", "0")
-			}
+	updateSplitSubPot := func(rem int) {
+		if !foundSubPot || isLastForPot {
+			return
+		}
+		if rem > 0 {
+			subPotEl.Set("textContent", "")
+			c.renderChipStack(subPotEl, rem)
+			subPotEl.Call("setAttribute", "data-pot-amount", strconv.Itoa(rem))
+		} else {
+			subPotEl.Get("style").Set("opacity", "0")
+		}
+	}
+
+	// Hide only this specific sub-pot's pill/container (keeping its flexbox box in place
+	// so sibling sub-pots do not jump sideways before their turn to slide).
+	hideSubPot := func() {
+		if !foundSubPot || !isLastForPot {
+			return
+		}
+		pills := subPotEl.Call("querySelectorAll", ".chip-amount-pill")
+		for p := 0; p < pills.Length(); p++ {
+			pills.Index(p).Get("style").Set("opacity", "0")
+		}
+		if !hideSourceStacks {
+			subPotEl.Get("style").Set("opacity", "0")
 		}
 	}
 
 	// Big payout (5-7 stacks): slide full stacks in two cohesive trips (e.g. 3 then 3)
-	// with a visible pause in between while Trip 1 rests at the winner and Trip 2 waits in the pot.
+	// with a visible pause in between while Trip 1 rests in front of the winner and Trip 2 waits in the sub-pot.
 	if len(snaps) >= 5 {
 		wave1Count := (len(snaps) + 1) / 2 // 6 -> 3+3, 5 -> 3+2, 7 -> 4+3
 		split := len(snaps) - wave1Count
 		wave1 := snaps[split:] // front half slides first
-		wave2 := snaps[:split] // back half waits in pot, then slides to complete destination structure
+		wave2 := snaps[:split] // back half waits in sub-pot, then slides to complete destination structure
 
 		const wave1Dur = 480
 		const pauseMs = 340
 		const wave2Dur = 500
-		const settleMs = 120
+		const settleMs = 220
 
 		var landedNodes []js.Value
 		c.playChipSlide(len(wave1))
+		if foundSubPot && !isLastForPot {
+			updateSplitSubPot(remAfter + winnings/2)
+		}
 		for _, s := range wave1 {
 			if hideSourceStacks {
 				s.srcEl.Get("style").Set("opacity", "0")
@@ -2169,7 +2325,10 @@ func (c *Client) flyPayoutToSeat(winnings int, potEl, targetSeatEl js.Value, isS
 				return nil
 			}
 			c.playChipSlide(len(wave2))
-			hidePotPill()
+			if foundSubPot && !isLastForPot {
+				updateSplitSubPot(remAfter)
+			}
+			hideSubPot()
 			for idx, s := range wave2 {
 				if hideSourceStacks {
 					s.srcEl.Get("style").Set("opacity", "0")
@@ -2184,6 +2343,9 @@ func (c *Client) flyPayoutToSeat(winnings int, potEl, targetSeatEl js.Value, isS
 							cleanFn.Release()
 							for _, n := range landedNodes {
 								n.Call("remove")
+							}
+							if foundSubPot && isLastForPot {
+								subPotEl.Get("style").Set("opacity", "0")
 							}
 							if onDone != nil {
 								onDone()
@@ -2202,10 +2364,15 @@ func (c *Client) flyPayoutToSeat(winnings int, potEl, targetSeatEl js.Value, isS
 		return
 	}
 
-	// Standard payout (1-4 stacks): single crisp cohesive direct slide to destination.
+	// Standard payout (1-4 stacks): single crisp cohesive direct slide to felt in front of winner.
 	const dur = 360
+	const settleMs = 140
+	var landedNodes []js.Value
 	c.playChipSlide(len(snaps))
-	hidePotPill()
+	if foundSubPot && !isLastForPot {
+		updateSplitSubPot(remAfter)
+	}
+	hideSubPot()
 	for idx, s := range snaps {
 		if hideSourceStacks {
 			s.srcEl.Get("style").Set("opacity", "0")
@@ -2214,9 +2381,26 @@ func (c *Client) flyPayoutToSeat(winnings int, potEl, targetSeatEl js.Value, isS
 		toTop := toCY + s.relY - s.h/2
 		var cb func()
 		if idx == len(snaps)-1 {
-			cb = onDone
+			cb = func() {
+				var cleanFn js.Func
+				cleanFn = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+					cleanFn.Release()
+					for _, n := range landedNodes {
+						n.Call("remove")
+					}
+					if foundSubPot && isLastForPot {
+						subPotEl.Get("style").Set("opacity", "0")
+					}
+					if onDone != nil {
+						onDone()
+					}
+					return nil
+				})
+				js.Global().Call("setTimeout", cleanFn, settleMs)
+			}
 		}
-		c.launchFlyingNodeTo(makeNode(s), s.left, s.top, s.w, s.h, toLeft, toTop, s.zIndex, dur, true, cb)
+		node := c.launchFlyingNodeTo(makeNode(s), s.left, s.top, s.w, s.h, toLeft, toTop, s.zIndex, dur, false, cb)
+		landedNodes = append(landedNodes, node)
 	}
 }
 
@@ -2226,8 +2410,10 @@ func (c *Client) flyBetSeatToPot(seat int) {
 	if !betEl.IsNull() && !betEl.IsUndefined() && betEl.Get("childElementCount").Int() > 0 {
 		c.flyClusterDirectly(betEl, potEl, 250, true, nil)
 		betEl.Set("textContent", "")
+		betEl.Call("removeAttribute", "data-bet-amount")
 	}
 	if seat >= 0 && seat < model.MaxTableSize {
+		c.betAnimGen[seat]++
 		c.currentBets[seat] = 0
 	}
 }
@@ -2237,9 +2423,20 @@ func (c *Client) flyAllBetsToPot(gen int, onDone func()) {
 	var activeBets []js.Value
 	for i := 0; i < model.MaxTableSize; i++ {
 		betEl := c.document.Call("getElementById", fmt.Sprintf("player_bet_%d", i))
+		// If an incremental bet slide hadn't merged yet, finalize betEl to the full bet before sweeping.
+		if c.currentBets[i] > 0 && !betEl.IsNull() && !betEl.IsUndefined() {
+			curAttr := betEl.Call("getAttribute", "data-bet-amount")
+			if curAttr.IsNull() || curAttr.IsUndefined() || curAttr.String() != strconv.Itoa(c.currentBets[i]) {
+				betEl.Set("textContent", "")
+				c.renderChipStack(betEl, c.currentBets[i])
+				betEl.Call("setAttribute", "data-bet-amount", strconv.Itoa(c.currentBets[i]))
+			}
+			betEl.Get("style").Set("opacity", "1")
+		}
 		if !betEl.IsNull() && !betEl.IsUndefined() && betEl.Get("childElementCount").Int() > 0 {
 			activeBets = append(activeBets, betEl)
 		}
+		c.betAnimGen[i]++
 		c.currentBets[i] = 0
 	}
 	if len(activeBets) == 0 {
@@ -2265,6 +2462,7 @@ func (c *Client) flyAllBetsToPot(gen int, onDone func()) {
 	for _, betEl := range activeBets {
 		c.flyClusterDirectly(betEl, potEl, sweepDur, false, finishOne)
 		betEl.Set("textContent", "")
+		betEl.Call("removeAttribute", "data-bet-amount")
 	}
 }
 
@@ -3389,15 +3587,12 @@ func (c *Client) renderPot(pot model.Pot) {
 	potDiv := c.document.Call("getElementById", "pot")
 	potDiv.Set("textContent", "")
 	total := 0
-	pots := append([]model.SubPot{pot.MainPot}, pot.SidePots...)
-	for i, p := range pots {
-		if p.Pot <= 0 {
-			continue
-		}
+	for potIdx, p := range pot.ActiveSubPots() {
 		total += p.Pot
 		potChipsDiv := c.document.Call("createElement", "div")
 		potChipsDiv.Set("className", "pot-chips")
-		potChipsDiv.Call("setAttribute", "data-pot-index", strconv.Itoa(i))
+		potChipsDiv.Call("setAttribute", "data-pot-index", strconv.Itoa(potIdx))
+		potChipsDiv.Call("setAttribute", "data-pot-amount", strconv.Itoa(p.Pot))
 		c.renderChipStack(potChipsDiv, p.Pot)
 		potDiv.Call("appendChild", potChipsDiv)
 	}

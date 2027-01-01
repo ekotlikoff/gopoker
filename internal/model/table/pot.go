@@ -119,13 +119,22 @@ func (hand *Hand) getPlayerRanking() [][]*Player {
 	return playerRanking
 }
 
+// ActiveSubPots returns all non-empty sub-pots in the exact order that
+// distributePots assigns Winner.PotIndex (0, 1, 2, ...).
+func (p Pot) ActiveSubPots() []SubPot {
+	all := append([]SubPot{p.MainPot}, p.SidePots...)
+	out := make([]SubPot, 0, len(all))
+	for _, sp := range all {
+		if sp.Pot > 0 {
+			out = append(out, sp)
+		}
+	}
+	return out
+}
+
 func (hand *Hand) distributePots(playerRanking [][]*Player) []Winner {
 	var out []Winner
-	potIdx := 0
-	for _, pot := range append([]SubPot{hand.Pot.MainPot}, hand.Pot.SidePots...) {
-		if pot.Pot <= 0 {
-			continue
-		}
+	for potIdx, pot := range hand.Pot.ActiveSubPots() {
 		for _, pRanking := range playerRanking {
 			winners := []*Player{}
 			for _, p := range pRanking {
@@ -147,7 +156,6 @@ func (hand *Hand) distributePots(playerRanking [][]*Player) []Winner {
 				break
 			}
 		}
-		potIdx++
 	}
 	return out
 }
