@@ -121,6 +121,7 @@ func (hand *Hand) getPlayerRanking() [][]*Player {
 
 func (hand *Hand) distributePots(playerRanking [][]*Player) []Winner {
 	var out []Winner
+	potIdx := 0
 	for _, pot := range append([]SubPot{hand.Pot.MainPot}, hand.Pot.SidePots...) {
 		if pot.Pot <= 0 {
 			continue
@@ -141,11 +142,12 @@ func (hand *Hand) distributePots(playerRanking [][]*Player) []Winner {
 					}
 					pot.Pot -= winnings
 					p.Funds += winnings
-					out = append(out, Winner{Player: *p, Winnings: winnings})
+					out = append(out, Winner{Player: *p, Winnings: winnings, PotIndex: potIdx})
 				}
 				break
 			}
 		}
+		potIdx++
 	}
 	return out
 }

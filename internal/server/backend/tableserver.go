@@ -1,6 +1,8 @@
 package tableserver
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"log"
@@ -33,11 +35,23 @@ const (
 	Refresh
 	// SetChipCount is the admin's setting of a player's chips.
 	SetChipCount
+	// Kick is the admin's action to force-stand or remove an AFK player.
+	Kick
+	// TransferAdmin hands table leadership to another player at the table.
+	TransferAdmin
+	// UpdateBlinds updates the table's big blind starting on the next hand.
+	UpdateBlinds
+	// Rebuy tops up a player's chips to the table starting stack when not active in a hand.
+	Rebuy
 
+	defaultBigBlind         = 20
+	defaultStartingChips    = 2000
 	defaultTimeToBet        = time.Second * 30
 	defaultTimeBetweenHands = time.Second * 5
+	foldTimeBetweenHands    = time.Second * 2
 	maxTimeBetweenHands     = time.Second * 15
-	defaultTimeBetweenDeals = time.Second * 2
+	defaultTimeBetweenDeals = time.Millisecond * 850
+	allInTimeBetweenDeals   = time.Second * 2
 	maxConcurrentTables     = 10
 )
 
@@ -72,6 +86,7 @@ type (
 	// TableConfig defines the TableServer's opinion of how a given Table should be run.
 	TableConfig struct {
 		TimeToBet        time.Duration
+		NoTimer          bool
 		TimeBetweenHands time.Duration
 		TimeBetweenDeals time.Duration
 		ModelConfig      model.TableConfig
@@ -79,10 +94,11 @@ type (
 	// StateUpdate is an update to the table's state, for things that don't happen immediately or based
 	// on a clear user action.
 	// For example: folks looking to stand start standing after a hand, the table stops playing due to
-	// too few players
+	// too few players, or leadership transfers to a new admin.
 	StateUpdate struct {
 		PlayStopped bool
 		NowStanding []string
+		NewAdmin    string `json:",omitempty"`
 	}
 	// PlayerUpdateType is the type of table update sent to a client.
 	PlayerUpdateType int
@@ -112,6 +128,10 @@ type (
 		TimeRemaining time.Duration
 		// TimeElapsed in bet
 		TimeElapsed time.Duration
+		// NoTimer indicates the table has turn timers disabled.
+		NoTimer bool `json:",omitempty"`
+		// CurrentBet is the street's current bet to match.
+		CurrentBet int `json:",omitempty"`
 		// CurrentBets is the current bets from each player.
 		CurrentBets []int
 		// CurrentFunds is the current funds for each player.
@@ -130,6 +150,8 @@ type (
 		TableAction TableAction
 		// StateUpdate is an update to the table's state
 		StateUpdate StateUpdate
+		// ActiveSeats lists seats dealt into the active hand (for face-down card display).
+		ActiveSeats []int `json:",omitempty"`
 		// RevealedHands maps seat index to hole cards when players are all-in and betting is done.
 		RevealedHands map[int][]poker.Card `json:",omitempty"`
 	}
@@ -163,17 +185,19 @@ type (
 	}
 	// Table is an instance of an ongoing game the TableServer is hosting.
 	Table struct {
-		name        string
-		tableConfig TableConfig
-		adminName   string
-		mutex       sync.Mutex
-		table       *model.Table
-		clock       clock
-		playing     bool
-		pauseChan   chan TableAction
-		unpauseChan chan TableAction
-		paused      bool
-		players     map[string]*Player
+		name         string
+		tableConfig  TableConfig
+		adminName    string
+		hasPassword  bool
+		passwordHash [32]byte
+		mutex        sync.Mutex
+		table        *model.Table
+		clock        clock
+		playing      bool
+		pauseChan    chan TableAction
+		unpauseChan  chan TableAction
+		paused       bool
+		players      map[string]*Player
 	}
 	// TableServer is the server that orchestrates one or more ongoing Tables.
 	TableServer struct {
@@ -194,6 +218,7 @@ type (
 		TableConfig     TableConfig     `json:"tableConfig,omitempty"`
 		PlayerName      string          `json:"playerName,omitempty"`
 		Amount          int             `json:"amount,omitempty"`
+		Password        string          `json:"-"`
 		player          *Player
 	}
 
@@ -209,13 +234,21 @@ type (
 	}
 )
 
-func defaultTableConfig() TableConfig {
+// DefaultTableConfig returns the default hosted table configuration ($10/$20 blinds, $2,000 starting stack).
+func DefaultTableConfig() TableConfig {
 	return TableConfig{
 		TimeToBet:        defaultTimeToBet,
 		TimeBetweenHands: defaultTimeBetweenHands,
 		TimeBetweenDeals: defaultTimeBetweenDeals,
-		ModelConfig:      model.DefaultConfig(),
+		ModelConfig: model.TableConfig{
+			MinBet:       defaultBigBlind,
+			DefaultFunds: defaultStartingChips,
+		},
 	}
+}
+
+func defaultTableConfig() TableConfig {
+	return DefaultTableConfig()
 }
 
 // NewPlayer creates a new Player.
@@ -292,14 +325,14 @@ func (ts *TableServer) Stop() {
 	close(ts.tableActions)
 }
 
-func (ts *TableServer) newTable(name string, config TableConfig, creator string) error {
-	if config.ModelConfig.MinBet < 2 {
-		config.ModelConfig.MinBet = model.DefaultMinBet
+func (ts *TableServer) newTable(name string, config TableConfig, creator string, password string) error {
+	if config.ModelConfig.MinBet < 2 || config.ModelConfig.MinBet%2 != 0 {
+		config.ModelConfig.MinBet = defaultBigBlind
 	}
 	if config.ModelConfig.DefaultFunds < 10 {
-		config.ModelConfig.DefaultFunds = model.DefaultFunds
+		config.ModelConfig.DefaultFunds = defaultStartingChips
 	}
-	if config.TimeToBet <= 0 {
+	if !config.NoTimer && config.TimeToBet <= 0 {
 		config.TimeToBet = defaultTimeToBet
 	}
 	if config.TimeBetweenHands < 0 {
@@ -315,7 +348,7 @@ func (ts *TableServer) newTable(name string, config TableConfig, creator string)
 	} else if _, ok := ts.tables[name]; ok {
 		return errors.New("duplicate name")
 	}
-	ts.tables[name] = &Table{
+	tbl := &Table{
 		name: name, table: model.NewTableWithConfig(config.ModelConfig),
 		adminName: creator, tableConfig: config,
 		pauseChan:   make(chan TableAction),
@@ -323,15 +356,43 @@ func (ts *TableServer) newTable(name string, config TableConfig, creator string)
 		players:     make(map[string]*Player),
 		clock:       ts.clock,
 	}
+	if password != "" {
+		tbl.hasPassword = true
+		tbl.passwordHash = sha256.Sum256([]byte(password))
+	}
+	ts.tables[name] = tbl
 	return nil
+}
+
+// HasPassword reports whether joining this table requires a password.
+func (t *Table) HasPassword() bool {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	return t.hasPassword
+}
+
+func (t *Table) checkPassword(pw string) bool {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	if !t.hasPassword {
+		return true
+	}
+	h := sha256.Sum256([]byte(pw))
+	return subtle.ConstantTimeCompare(t.passwordHash[:], h[:]) == 1
 }
 
 // JoinTableAction makes a Join action.
 func JoinTableAction(t string, p *Player) TableAction {
+	return JoinTableActionWithPassword(t, p, "")
+}
+
+// JoinTableActionWithPassword makes a Join action with an optional table password.
+func JoinTableActionWithPassword(t string, p *Player, password string) TableAction {
 	return TableAction{
 		TableActionType: Join,
 		TableName:       t,
 		PlayerName:      p.GetName(),
+		Password:        password,
 		player:          p,
 	}
 }
@@ -360,11 +421,17 @@ func StandTableAction(t string, p *Player) TableAction {
 
 // CreateTableAction makes a Create action.
 func CreateTableAction(t string, p *Player) TableAction {
+	return CreateTableActionWithConfig(t, p, defaultTableConfig(), "")
+}
+
+// CreateTableActionWithConfig makes a Create action with custom settings and optional password.
+func CreateTableActionWithConfig(t string, p *Player, cfg TableConfig, password string) TableAction {
 	return TableAction{
 		TableActionType: Create,
 		TableName:       t,
-		TableConfig:     defaultTableConfig(),
+		TableConfig:     cfg,
 		PlayerName:      p.GetName(),
+		Password:        password,
 		player:          p,
 	}
 }
@@ -420,6 +487,7 @@ func (ts *TableServer) Serve() {
 				a.TableName,
 				a.TableConfig,
 				a.player.playerModel.Name,
+				a.Password,
 			)
 		case Stand:
 			ts.mutex.Lock()
@@ -470,12 +538,14 @@ func (ts *TableServer) Serve() {
 			err = a.player.Leave()
 			if err == nil && t != nil {
 				playerName := a.player.GetName()
+				var newAdmin string
 				t.mutex.Lock()
 				delete(t.players, playerName)
 				remaining := len(t.players)
 				if t.adminName == playerName {
 					for nextName := range t.players {
 						t.adminName = nextName
+						newAdmin = nextName
 						break
 					}
 				}
@@ -489,6 +559,9 @@ func (ts *TableServer) Serve() {
 					delete(ts.tables, t.name)
 				} else {
 					t.sendPlayerUpdates(newTableUpdate(a))
+					if newAdmin != "" {
+						t.sendPlayerUpdates(newAdminUpdate(newAdmin))
+					}
 				}
 			}
 			ts.mutex.Unlock()
@@ -497,7 +570,11 @@ func (ts *TableServer) Serve() {
 			err = fmt.Errorf("table %q does not exist", a.TableName)
 			for _, t := range ts.tables {
 				if t.name == a.TableName {
-					err = a.player.join(t)
+					if !t.checkPassword(a.Password) {
+						err = errors.New("incorrect table password")
+					} else {
+						err = a.player.join(t)
+					}
 					break
 				}
 			}
@@ -558,6 +635,110 @@ func (ts *TableServer) Serve() {
 					err = setErr
 				} else {
 					table.broadcast(newTableUpdate(a))
+				}
+			}
+			ts.mutex.Unlock()
+		case Kick:
+			ts.mutex.Lock()
+			table, ok := ts.tables[a.TableName]
+			if !ok {
+				err = fmt.Errorf("table %q not found", a.TableName)
+			} else if table.getAdminName() != a.player.GetName() {
+				err = errors.New("only the table leader can kick players")
+			} else if a.PlayerName == "" || a.PlayerName == a.player.GetName() {
+				err = errors.New("invalid target player")
+			} else {
+				target := table.getPlayerByName(a.PlayerName)
+				if target == nil || target.GetTable() != table {
+					err = fmt.Errorf("player %s not found at table", a.PlayerName)
+				} else {
+					playing := table.IsPlaying()
+					seat, stoodNow, fErr := table.table.ForceStand(a.PlayerName, playing)
+					if fErr != nil {
+						err = fErr
+					} else if playing {
+						// If it's currently their turn, fold them immediately so they don't burn the clock.
+						select {
+						case target.requestChan <- model.RoundAction{ActionType: model.Fold}:
+						default:
+						}
+						table.sendPlayerUpdates(newTableUpdate(a))
+					} else {
+						if stoodNow && seat >= 0 {
+							standAct := TableAction{
+								TableActionType: Stand,
+								TableName:       table.name,
+								PlayerName:      a.PlayerName,
+								Seat:            seat,
+							}
+							table.sendPlayerUpdates(newTableUpdate(standAct))
+						}
+						_ = target.Leave()
+						target.mutex.Lock()
+						target.table = nil
+						target.mutex.Unlock()
+						table.sendPlayerUpdates(newTableUpdate(a))
+						table.mutex.Lock()
+						delete(table.players, a.PlayerName)
+						table.mutex.Unlock()
+					}
+				}
+			}
+			ts.mutex.Unlock()
+		case TransferAdmin:
+			ts.mutex.Lock()
+			table, ok := ts.tables[a.TableName]
+			if !ok {
+				err = fmt.Errorf("table %q not found", a.TableName)
+			} else if table.getAdminName() != a.player.GetName() {
+				err = errors.New("only the table leader can transfer leadership")
+			} else if a.PlayerName == "" || a.PlayerName == a.player.GetName() {
+				err = errors.New("select another player to become leader")
+			} else {
+				target := table.getPlayerByName(a.PlayerName)
+				if target == nil || target.GetTable() != table {
+					err = fmt.Errorf("player %s is not at this table", a.PlayerName)
+				} else {
+					table.mutex.Lock()
+					table.adminName = a.PlayerName
+					table.mutex.Unlock()
+					table.sendPlayerUpdates(newAdminUpdate(a.PlayerName))
+				}
+			}
+			ts.mutex.Unlock()
+		case UpdateBlinds:
+			ts.mutex.Lock()
+			table, ok := ts.tables[a.TableName]
+			if !ok {
+				err = fmt.Errorf("table %q not found", a.TableName)
+			} else if table.getAdminName() != a.player.GetName() {
+				err = errors.New("only the table leader can change blinds")
+			} else if uErr := table.table.UpdateMinBet(a.Amount); uErr != nil {
+				err = uErr
+			} else {
+				table.mutex.Lock()
+				table.tableConfig.ModelConfig.MinBet = a.Amount
+				table.mutex.Unlock()
+				table.sendPlayerUpdates(newTableUpdate(a))
+			}
+			ts.mutex.Unlock()
+		case Rebuy:
+			ts.mutex.Lock()
+			table := a.player.GetTable()
+			if table == nil {
+				err = errors.New("you are not at a table")
+			} else {
+				newFunds, rErr := table.table.RebuyPlayer(a.player.GetName(), table.IsPlaying())
+				if rErr != nil {
+					err = rErr
+				} else {
+					chipAct := TableAction{
+						TableActionType: SetChipCount,
+						TableName:       table.name,
+						PlayerName:      a.player.GetName(),
+						Amount:          newFunds,
+					}
+					table.sendPlayerUpdates(newTableUpdate(chipAct))
 				}
 			}
 			ts.mutex.Unlock()
@@ -807,9 +988,21 @@ func (t *Table) getTimeToBet() time.Duration {
 	return t.tableConfig.TimeToBet
 }
 
+func (t *Table) isNoTimer() bool {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	return t.tableConfig.NoTimer
+}
+
 func (t *Table) getTimeBetweenHands(finalBetterCount int, winners []model.Winner) time.Duration {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
+	if t.tableConfig.TimeBetweenHands == 0 {
+		return 0
+	}
+	if len(winners) > 0 && winners[0].Player.Hole == nil {
+		return min(t.tableConfig.TimeBetweenHands, foldTimeBetweenHands)
+	}
 	var totalPot int
 	var totalAllInners int
 	for _, w := range winners {
@@ -822,15 +1015,21 @@ func (t *Table) getTimeBetweenHands(finalBetterCount int, winners []model.Winner
 	// Increase wait time by 20% for every 2 final betters
 	multiplier *= max(1.0, math.Pow(1.2, float64(finalBetterCount/2)))
 	// Increase wait time by 20% for every DefaultFunds in the pot
-	multiplier *= max(1.0, math.Pow(1.02, float64(totalPot/(t.tableConfig.ModelConfig.DefaultFunds/10.0))))
+	denom := float64(t.tableConfig.ModelConfig.DefaultFunds) / 10.0
+	if denom > 0 {
+		multiplier *= max(1.0, math.Pow(1.02, float64(totalPot)/denom))
+	}
 	// Increase wait time by 50% for every all in
 	multiplier *= max(1.0, math.Pow(1.5, float64(totalAllInners)))
 	return min(maxTimeBetweenHands, time.Duration(float64(t.tableConfig.TimeBetweenHands)*multiplier))
 }
 
-func (t *Table) getTimeBetweenDeals() time.Duration {
+func (t *Table) getTimeBetweenDeals(allIn bool) time.Duration {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
+	if allIn && t.tableConfig.TimeBetweenDeals > 0 {
+		return max(t.tableConfig.TimeBetweenDeals, allInTimeBetweenDeals)
+	}
 	return t.tableConfig.TimeBetweenDeals
 }
 
@@ -911,7 +1110,7 @@ func (ts *TableServer) serveTable(t *Table) error {
 		t.listenForPlayerActions()
 		for !t.table.HandDone() {
 			t.handlePause()
-			t.clock.sleep(t.getTimeBetweenDeals())
+			t.clock.sleep(t.getTimeBetweenDeals(t.table.BettingDone()))
 			t.table.Deal()
 			var revealed map[int][]poker.Card
 			if t.table.BettingDone() {
@@ -933,8 +1132,8 @@ func (ts *TableServer) serveTable(t *Table) error {
 		log.Println("serveTable: hand over")
 		timeBetweenHands := t.getTimeBetweenHands(finalBetterCount, winners)
 		t.sendPlayerUpdates(newHandOverUpdate(winners, timeBetweenHands, t))
-		standers := t.table.HandleStanders()
 		t.clock.sleep(timeBetweenHands)
+		standers := t.table.HandleStanders()
 		for _, name := range standers {
 			if p := t.getPlayerByName(name); p != nil {
 				a := StandTableAction(t.name, p)
@@ -999,6 +1198,8 @@ func (t *Table) sendNewHandUpdates(bb int, d string) {
 	bets := t.currentBets()
 	funds := t.currentFunds()
 	pot := t.Hand().Pot.Clone()
+	activeSeats := t.table.ActiveSeats()
+	currentBet := t.table.CurrentBet()
 	var wg sync.WaitGroup
 	for _, p := range players {
 		hole := append([]poker.Card(nil), p.playerModel.Hole...)
@@ -1008,9 +1209,11 @@ func (t *Table) sendNewHandUpdates(bb int, d string) {
 				Hole:         hole,
 				BigBlind:     bb,
 				Dealer:       d,
+				CurrentBet:   currentBet,
 				CurrentBets:  bets,
 				CurrentFunds: funds,
 				Pot:          pot.Clone(),
+				ActiveSeats:  append([]int(nil), activeSeats...),
 			}, t.clock, &wg)
 	}
 	wg.Wait()
@@ -1050,6 +1253,15 @@ func newStateUpdate(playStopped bool, nowStanding []string) *PlayerUpdate {
 	}
 }
 
+func newAdminUpdate(adminName string) *PlayerUpdate {
+	return &PlayerUpdate{
+		Type: StateUpdateT,
+		StateUpdate: StateUpdate{
+			NewAdmin: adminName,
+		},
+	}
+}
+
 // NewFullUpdate creates a FullUpdateT from the player's table
 func (p *Player) NewFullUpdate() (*PlayerUpdate, error) {
 	p.mutex.Lock()
@@ -1072,13 +1284,15 @@ func newTableUpdate(a TableAction) *PlayerUpdate {
 	}
 }
 
-func newBetUpdate(p *Player, timeRemaining time.Duration, timeElapsed time.Duration) *PlayerUpdate {
+func newBetUpdate(p *Player, timeRemaining time.Duration, timeElapsed time.Duration, currentBet int, noTimer bool) *PlayerUpdate {
 	return &PlayerUpdate{
 		Type:          BetUpdateT,
 		CurrentBetter: p.GetName(),
 		CurrentSeat:   p.GetSeat(),
+		CurrentBet:    currentBet,
 		TimeRemaining: timeRemaining,
 		TimeElapsed:   timeElapsed,
+		NoTimer:       noTimer,
 	}
 }
 
@@ -1092,6 +1306,7 @@ func (t *Table) newRoundUpdate(a model.RoundAction, p *model.Player, roundDone, 
 		RoundAction:        a,
 		CurrentBetter:      p.Name,
 		CurrentSeat:        p.SeatIndex,
+		CurrentBet:         t.table.CurrentBet(),
 		CurrentBets:        t.currentBets(),
 		CurrentFunds:       t.currentFunds(),
 		Pot:                t.Hand().Pot.Clone(),
@@ -1178,10 +1393,14 @@ func (p *Player) sendPlayerUpdate(u *PlayerUpdate, c clock, wg *sync.WaitGroup) 
 func getPlayerAction(timeRemaining, elapsedTime time.Duration, player *Player, t *Table) (model.RoundAction, time.Duration) {
 	log.Println("Waiting for action from", player.GetName())
 	action := model.RoundAction{ActionType: model.Fold}
+	noTimer := t.isNoTimer()
 	n := t.clock.now()
 	for {
-		afterChan := t.clock.after(timeRemaining - elapsedTime)
-		t.sendPlayerUpdates(newBetUpdate(player, timeRemaining, elapsedTime))
+		var afterChan <-chan time.Time
+		if !noTimer {
+			afterChan = t.clock.after(timeRemaining - elapsedTime)
+		}
+		t.sendPlayerUpdates(newBetUpdate(player, timeRemaining, elapsedTime, t.table.CurrentBet(), noTimer))
 		select {
 		case a := <-t.pauseChan:
 			elapsedTime += t.clock.now().Sub(n)
@@ -1271,6 +1490,14 @@ func (t TableActionType) String() string {
 		return "Refresh"
 	case SetChipCount:
 		return "SetChipCount"
+	case Kick:
+		return "Kick"
+	case TransferAdmin:
+		return "TransferAdmin"
+	case UpdateBlinds:
+		return "UpdateBlinds"
+	case Rebuy:
+		return "Rebuy"
 	default:
 		return "Unknown"
 	}

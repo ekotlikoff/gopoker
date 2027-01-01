@@ -200,6 +200,7 @@ func (gw *Gateway) Handler() http.Handler {
 		})))
 	mux.Handle(bp+"/session", middleware("session", http.HandlerFunc(Session)))
 	mux.Handle(bp+"/tables", middleware("tables", http.HandlerFunc(gw.Tables)))
+	mux.Handle(bp+"/tables/join", middleware("tables_join", http.HandlerFunc(gw.joinTable)))
 	mux.Handle(bp+"/ws", middleware("ws", http.HandlerFunc(gw.Websocket)))
 	mux.Handle(bp+"/login", middleware("login", http.HandlerFunc(gw.login)))
 	// Prometheus metrics endpoint
@@ -284,11 +285,15 @@ func (gw *Gateway) getTables(w http.ResponseWriter, _ *http.Request) {
 	ts := gw.TableServer.GetTables()
 	tableSummaries := make([]model.TableSummary, 0, len(ts))
 	for name, table := range ts {
+		cfg := table.TableConfig()
 		tableSummaries = append(tableSummaries, model.TableSummary{
-			Name:         name,
-			PlayerCount:  table.PlayerCount(),
-			StanderCount: table.StanderCount(),
-			IsPlaying:    table.IsPlaying(),
+			Name:          name,
+			PlayerCount:   table.PlayerCount(),
+			StanderCount:  table.StanderCount(),
+			IsPlaying:     table.IsPlaying(),
+			BigBlind:      cfg.ModelConfig.MinBet,
+			StartingChips: cfg.ModelConfig.DefaultFunds,
+			HasPassword:   table.HasPassword(),
 		})
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -362,7 +367,11 @@ func (gw *Gateway) login(w http.ResponseWriter, r *http.Request) {
 func (gw *Gateway) createTable(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req struct {
-		Name string `json:"name"`
+		Name             string `json:"name"`
+		BigBlind         int    `json:"big_blind"`
+		StartingChips    int    `json:"starting_chips"`
+		TimeToBetSeconds *int   `json:"time_to_bet_seconds"`
+		Password         string `json:"password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -387,7 +396,41 @@ func (gw *Gateway) createTable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	action := tableserver.CreateTableAction(tableName, player)
+	cfg := tableserver.DefaultTableConfig()
+	if req.BigBlind != 0 {
+		if req.BigBlind < 2 || req.BigBlind > 10000 || req.BigBlind%2 != 0 {
+			http.Error(w, "Big blind must be an even number between 2 and 10000", http.StatusBadRequest)
+			return
+		}
+		cfg.ModelConfig.MinBet = req.BigBlind
+	}
+	if req.StartingChips != 0 {
+		if req.StartingChips < cfg.ModelConfig.MinBet*10 || req.StartingChips > 1000000 {
+			http.Error(w, "Starting chips must be between 10x the big blind and 1000000", http.StatusBadRequest)
+			return
+		}
+		cfg.ModelConfig.DefaultFunds = req.StartingChips
+	} else if cfg.ModelConfig.DefaultFunds < cfg.ModelConfig.MinBet*10 {
+		cfg.ModelConfig.DefaultFunds = min(1000000, cfg.ModelConfig.MinBet*100)
+	}
+	if req.TimeToBetSeconds != nil {
+		secs := *req.TimeToBetSeconds
+		if secs == 0 {
+			cfg.NoTimer = true
+		} else if secs >= 10 && secs <= 120 {
+			cfg.NoTimer = false
+			cfg.TimeToBet = time.Duration(secs) * time.Second
+		} else {
+			http.Error(w, "Turn timer must be 0 (no timer) or between 10 and 120 seconds", http.StatusBadRequest)
+			return
+		}
+	}
+	if len(req.Password) > 64 {
+		http.Error(w, "Table password must be at most 64 characters", http.StatusBadRequest)
+		return
+	}
+
+	action := tableserver.CreateTableActionWithConfig(tableName, player, cfg, req.Password)
 	gw.TableServer.SendTableAction(action)
 	resp := player.GetTableResponse()
 	if resp.Err != "" {
@@ -395,7 +438,7 @@ func (gw *Gateway) createTable(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, resp.Err, http.StatusBadRequest)
 		return
 	}
-	gw.TableServer.SendTableAction(tableserver.JoinTableAction(tableName, player))
+	gw.TableServer.SendTableAction(tableserver.JoinTableActionWithPassword(tableName, player, req.Password))
 	resp = player.GetTableResponse()
 	if resp.Err != "" {
 		http.Error(w, resp.Err, http.StatusBadRequest)
@@ -403,6 +446,64 @@ func (gw *Gateway) createTable(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(http.StatusCreated)
+}
+
+func (gw *Gateway) joinTable(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	var req struct {
+		Name     string `json:"name"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	player := getPlayerFromSession(r)
+	if player == nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	tableName, err := validateName(req.Name)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if len(req.Password) > 64 {
+		http.Error(w, "Table password must be at most 64 characters", http.StatusBadRequest)
+		return
+	}
+
+	if cur := player.GetTable(); cur != nil {
+		if cur.Name() == tableName {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.Error(w, "Player is already at another table", http.StatusBadRequest)
+		return
+	}
+
+	gw.TableServer.SendTableAction(tableserver.JoinTableActionWithPassword(tableName, player, req.Password))
+	resp := player.GetTableResponse()
+	if resp.Err != "" {
+		switch {
+		case strings.Contains(resp.Err, "password"):
+			http.Error(w, resp.Err, http.StatusForbidden)
+		case strings.Contains(resp.Err, "does not exist"):
+			http.Error(w, resp.Err, http.StatusNotFound)
+		default:
+			http.Error(w, resp.Err, http.StatusBadRequest)
+		}
+		return
+	}
+
+	w.WriteHeader(http.StatusOK)
 }
 
 // Session credit to https://www.sohamkamani.com/blog/2018/03/25/golang-session-authentication/
@@ -515,7 +616,11 @@ func (gw *Gateway) Websocket(w http.ResponseWriter, r *http.Request) {
 		gw.TableServer.SendTableAction(tableserver.JoinTableAction(table, player))
 		resp := player.GetTableResponse()
 		if resp.Err != "" {
-			http.Error(w, resp.Err, http.StatusNotFound)
+			if strings.Contains(resp.Err, "password") {
+				http.Error(w, resp.Err, http.StatusForbidden)
+			} else {
+				http.Error(w, resp.Err, http.StatusNotFound)
+			}
 			return
 		}
 	}
@@ -595,7 +700,11 @@ func isAllowedWSTableAction(t tableserver.TableActionType) bool {
 		tableserver.Pause,
 		tableserver.Unpause,
 		tableserver.Refresh,
-		tableserver.SetChipCount:
+		tableserver.SetChipCount,
+		tableserver.Kick,
+		tableserver.TransferAdmin,
+		tableserver.UpdateBlinds,
+		tableserver.Rebuy:
 		return true
 	default:
 		return false
