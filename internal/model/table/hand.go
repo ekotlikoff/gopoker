@@ -48,6 +48,8 @@ type (
 		BettingDone bool
 		// If no more dealing is needed for the hand
 		HandDone bool
+		// ActiveSeats lists seat indices currently active (not folded) in the hand.
+		ActiveSeats []int `json:",omitempty"`
 	}
 
 	// Round is a cycle of betting, there are 4 in a hand: pre-flop, flop, turn, river
@@ -64,6 +66,7 @@ type (
 	Winner struct {
 		Player   Player
 		Winnings int
+		PotIndex int
 	}
 
 	// ActionType an action a player can take during their turn in a round.
@@ -136,7 +139,7 @@ func (t *Table) FinishHand() ([]Winner, int, error) {
 		player := p.(*Player)
 		player.Hole = []poker.Card{}
 		if player.Funds == 0 {
-			player.StandUp()
+			player.WantToStandUp = true
 		}
 	})
 	return winners, finalBetterCount, t.incrementDealerIndex()

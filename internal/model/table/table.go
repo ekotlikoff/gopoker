@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"sync"
 
 	// https://jonathanhsiao.com/blog/evaluating-poker-hands-with-bit-math
@@ -33,10 +34,13 @@ const (
 type (
 	// TableSummary is a summary of a table for listing them in the UI.
 	TableSummary struct {
-		Name         string
-		PlayerCount  int
-		StanderCount int
-		IsPlaying    bool
+		Name          string
+		PlayerCount   int
+		StanderCount  int
+		IsPlaying     bool
+		BigBlind      int
+		StartingChips int
+		HasPassword   bool
 	}
 	// SerializableTable is the serializable version of a Table, containing all information a client needs.
 	SerializableTable struct {
@@ -136,6 +140,7 @@ func (t *Table) playersForHand() (*ring.Ring, Pot) {
 			if p.Funds <= 0 {
 				p.Standing = true
 				t.Players[index] = nil
+				t.Standers[p.Name] = p
 			} else {
 				playersPlaying = append(playersPlaying, p)
 				mainPot.Players[p.Name] = struct{}{}
@@ -152,6 +157,36 @@ func (t *Table) playersForHand() (*ring.Ring, Pot) {
 		out = out.Next()
 	}
 	return out.Prev(), Pot{MainPot: mainPot, SidePots: []SubPot{}}
+}
+
+func (t *Table) activeSeatsLocked() []int {
+	if t.Hand == nil || t.Hand.Players == nil {
+		return nil
+	}
+	seats := make([]int, 0, t.Hand.Players.Len())
+	t.Hand.Players.Do(func(v any) {
+		p := v.(*Player)
+		seats = append(seats, p.SeatIndex)
+	})
+	sort.Ints(seats)
+	return seats
+}
+
+// ActiveSeats returns sorted seat indices of all players still in the active hand.
+func (t *Table) ActiveSeats() []int {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	return t.activeSeatsLocked()
+}
+
+// CurrentBet returns the current street's bet to match (0 if no active round).
+func (t *Table) CurrentBet() int {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	if t.Hand == nil || t.Hand.Round == nil {
+		return 0
+	}
+	return t.Hand.Round.CurrentBet
 }
 
 // SerializableTable generates a SerializableTable copy from the Table.
@@ -186,6 +221,7 @@ func (t *Table) SerializableTable(name string) SerializableTable {
 			Pot:                t.Hand.Pot.Clone(),
 			BettingDone:        t.Hand.BettingDone,
 			HandDone:           t.Hand.HandDone,
+			ActiveSeats:        t.activeSeatsLocked(),
 		}
 		if t.Hand.Round != nil {
 			r := *t.Hand.Round
@@ -266,6 +302,64 @@ func (t *Table) SetPlayerFunds(name string, amount int) error {
 		return nil
 	}
 	return fmt.Errorf("player %s not found", name)
+}
+
+// UpdateMinBet updates the big blind for subsequent hands.
+func (t *Table) UpdateMinBet(minBet int) error {
+	if minBet < 2 || minBet%2 != 0 || minBet > 10000 {
+		return errors.New("big blind must be an even number between 2 and 10000")
+	}
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	t.TableConfig.MinBet = minBet
+	return nil
+}
+
+// RebuyPlayer tops a player's stack up to DefaultFunds when they are not active in a hand.
+func (t *Table) RebuyPlayer(name string, playing bool) (int, error) {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	var target *Player
+	for _, p := range t.Players {
+		if p != nil && p.Name == name {
+			target = p
+			break
+		}
+	}
+	if target == nil {
+		target = t.Standers[name]
+	}
+	if target == nil {
+		return 0, fmt.Errorf("player %s not found", name)
+	}
+	if playing && !target.Standing && len(target.Hole) > 0 {
+		return 0, errors.New("cannot rebuy while active in a hand")
+	}
+	if target.Funds >= t.TableConfig.DefaultFunds {
+		return target.Funds, errors.New("stack is already at or above starting chips")
+	}
+	target.Funds = t.TableConfig.DefaultFunds
+	return target.Funds, nil
+}
+
+// ForceStand stands up a seated player immediately (when not playing) or queues them to stand after the current hand.
+func (t *Table) ForceStand(name string, playing bool) (int, bool, error) {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	for i, p := range t.Players {
+		if p != nil && p.Name == name {
+			if playing {
+				p.WantToStandUp = true
+				return i, false, nil
+			}
+			p.Standing = true
+			p.WantToStandUp = false
+			t.Players[i] = nil
+			t.Standers[p.Name] = p
+			return i, true, nil
+		}
+	}
+	return -1, false, nil
 }
 
 // SitDown seat a player at the table
@@ -353,6 +447,10 @@ func (p *Player) StandNow() error {
 
 // StandUp a player at the next chance
 func (p *Player) StandUp() {
+	if p.table != nil {
+		p.table.mutex.Lock()
+		defer p.table.mutex.Unlock()
+	}
 	p.WantToStandUp = true
 }
 

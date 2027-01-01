@@ -325,3 +325,279 @@ func TestAdversarialRegressionProtections(t *testing.T) {
 		t.Fatalf("expected empty table to be garbage-collected on Leave, got %d", len(gw.TableServer.GetTables()))
 	}
 }
+
+func TestCustomConfigPasswordAndHostControls(t *testing.T) {
+	_, srv := newTestGateway(t)
+
+	aliceCookie := loginTestUser(t, srv, "AliceLeader")
+	bobCookie := loginTestUser(t, srv, "BobLeader")
+	charlieCookie := loginTestUser(t, srv, "CharlieKick")
+
+	// Reject odd big blind
+	badBBReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/poker/tables",
+		strings.NewReader(`{"name":"BadBB","big_blind":15}`))
+	badBBReq.AddCookie(aliceCookie)
+	badBBResp, err := http.DefaultClient.Do(badBBReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badBBResp.Body.Close()
+	if badBBResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for odd big blind, got %d", badBBResp.StatusCode)
+	}
+
+	// Reject too-small starting stack (< 10x BB)
+	badStackReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/poker/tables",
+		strings.NewReader(`{"name":"BadStack","big_blind":40,"starting_chips":200}`))
+	badStackReq.AddCookie(aliceCookie)
+	badStackResp, err := http.DefaultClient.Do(badStackReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badStackResp.Body.Close()
+	if badStackResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for too-small starting stack, got %d", badStackResp.StatusCode)
+	}
+
+	// Create password-protected table with custom blinds, stack, and NoTimer
+	createReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/poker/tables",
+		strings.NewReader(`{"name":"PrivateRoom","big_blind":40,"starting_chips":4000,"time_to_bet_seconds":0,"password":"secret123"}`))
+	createReq.AddCookie(aliceCookie)
+	createResp, err := http.DefaultClient.Do(createReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 on createTable, got %d", createResp.StatusCode)
+	}
+
+	// Verify /poker/tables exposes BigBlind, StartingChips, and HasPassword
+	listResp, err := http.Get(srv.URL + "/poker/tables")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listResp.Body.Close()
+	var summaries []model.TableSummary
+	if err := json.NewDecoder(listResp.Body).Decode(&summaries); err != nil {
+		t.Fatal(err)
+	}
+	if len(summaries) != 1 || summaries[0].BigBlind != 40 || summaries[0].StartingChips != 4000 || !summaries[0].HasPassword {
+		t.Fatalf("unexpected table summary: %+v", summaries)
+	}
+
+	// Direct WS join without password must fail with 403
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/poker/ws?table=PrivateRoom"
+	bobHdr := http.Header{}
+	bobHdr.Add("Cookie", bobCookie.Name+"="+bobCookie.Value)
+	bobHdr.Set("Origin", srv.URL)
+	if _, wsResp, err := websocket.DefaultDialer.Dial(wsURL, bobHdr); err == nil || wsResp == nil || wsResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on passwordless direct WS dial, err=%v resp=%v", err, wsResp)
+	}
+
+	// POST /poker/tables/join with wrong password must fail with 403
+	wrongJoinReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/poker/tables/join",
+		strings.NewReader(`{"name":"PrivateRoom","password":"wrong"}`))
+	wrongJoinReq.AddCookie(bobCookie)
+	wrongJoinResp, err := http.DefaultClient.Do(wrongJoinReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongJoinResp.Body.Close()
+	if wrongJoinResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for wrong password, got %d", wrongJoinResp.StatusCode)
+	}
+
+	// POST /poker/tables/join with correct password succeeds for Bob and Charlie
+	joinWithPw := func(cookie *http.Cookie) {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/poker/tables/join",
+			strings.NewReader(`{"name":"PrivateRoom","password":"secret123"}`))
+		req.AddCookie(cookie)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 on password join, got %d", resp.StatusCode)
+		}
+	}
+	joinWithPw(bobCookie)
+	joinWithPw(charlieCookie)
+
+	dial := func(cookie *http.Cookie) *websocket.Conn {
+		hdr := http.Header{}
+		hdr.Add("Cookie", cookie.Name+"="+cookie.Value)
+		hdr.Set("Origin", srv.URL)
+		c, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+		if err != nil {
+			t.Fatalf("WS dial failed: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		var initMsg ServerToPlayer
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if err := c.ReadJSON(&initMsg); err != nil {
+			t.Fatalf("initial FullUpdate read failed: %v", err)
+		}
+		return c
+	}
+
+	aliceWS := dial(aliceCookie)
+	bobWS := dial(bobCookie)
+	charlieWS := dial(charlieCookie)
+
+	waitFor := func(ws *websocket.Conn, desc string, pred func(ServerToPlayer) bool) ServerToPlayer {
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			_ = ws.SetReadDeadline(deadline)
+			var msg ServerToPlayer
+			if err := ws.ReadJSON(&msg); err != nil {
+				t.Fatalf("timed out waiting for %s: %v", desc, err)
+			}
+			if pred(msg) {
+				return msg
+			}
+		}
+	}
+
+	// 1. Alice transfers leadership to Bob -> Bob immediately receives NewAdmin StateUpdate
+	_ = aliceWS.WriteJSON(PlayerRequest{
+		Type: TableActionT,
+		TableAction: tableserver.TableAction{
+			TableActionType: tableserver.TransferAdmin,
+			PlayerName:      "BobLeader",
+		},
+	})
+	waitFor(bobWS, "NewAdmin=BobLeader", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil &&
+			m.PlayerUpdate.Type == tableserver.StateUpdateT &&
+			m.PlayerUpdate.StateUpdate.NewAdmin == "BobLeader"
+	})
+
+	// 2. Bob (new leader) updates blinds to 60 -> Alice receives UpdateBlinds broadcast
+	_ = bobWS.WriteJSON(PlayerRequest{
+		Type: TableActionT,
+		TableAction: tableserver.TableAction{
+			TableActionType: tableserver.UpdateBlinds,
+			Amount:          60,
+		},
+	})
+	waitFor(aliceWS, "UpdateBlinds=60", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil &&
+			m.PlayerUpdate.Type == tableserver.TableUpdateT &&
+			m.PlayerUpdate.TableAction.TableActionType == tableserver.UpdateBlinds &&
+			m.PlayerUpdate.TableAction.Amount == 60
+	})
+
+	// 3. Bob kicks Charlie (standing) -> Charlie receives Kick notification
+	_ = bobWS.WriteJSON(PlayerRequest{
+		Type: TableActionT,
+		TableAction: tableserver.TableAction{
+			TableActionType: tableserver.Kick,
+			PlayerName:      "CharlieKick",
+		},
+	})
+	waitFor(charlieWS, "Charlie Kick", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil &&
+			m.PlayerUpdate.Type == tableserver.TableUpdateT &&
+			m.PlayerUpdate.TableAction.TableActionType == tableserver.Kick &&
+			m.PlayerUpdate.TableAction.PlayerName == "CharlieKick"
+	})
+	_ = charlieWS.Close()
+
+	// 4. Bob leaves -> Alice automatically promoted and immediately receives NewAdmin StateUpdate
+	_ = bobWS.WriteJSON(PlayerRequest{
+		Type: TableActionT,
+		TableAction: tableserver.TableAction{
+			TableActionType: tableserver.Leave,
+		},
+	})
+	waitFor(aliceWS, "NewAdmin=AliceLeader on Leave", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil &&
+			m.PlayerUpdate.Type == tableserver.StateUpdateT &&
+			m.PlayerUpdate.StateUpdate.NewAdmin == "AliceLeader"
+	})
+	_ = bobWS.Close()
+
+	// 5. Dave joins, Alice & Dave sit and start a hand; verify ActiveSeats, NoTimer, Winner.PotIndex, and Rebuy
+	daveCookie := loginTestUser(t, srv, "DavePlay")
+	joinWithPw(daveCookie)
+	daveWS := dial(daveCookie)
+
+	_ = aliceWS.WriteJSON(PlayerRequest{
+		Type:        TableActionT,
+		TableAction: tableserver.TableAction{TableActionType: tableserver.Sit, Seat: 0},
+	})
+	_ = daveWS.WriteJSON(PlayerRequest{
+		Type:        TableActionT,
+		TableAction: tableserver.TableAction{TableActionType: tableserver.Sit, Seat: 1},
+	})
+	time.Sleep(80 * time.Millisecond)
+
+	_ = aliceWS.WriteJSON(PlayerRequest{
+		Type:        TableActionT,
+		TableAction: tableserver.TableAction{TableActionType: tableserver.Start},
+	})
+
+	nh := waitFor(aliceWS, "NewHandUpdateT", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil && m.PlayerUpdate.Type == tableserver.NewHandUpdateT
+	})
+	if nh.PlayerUpdate.BigBlind != 60 {
+		t.Fatalf("expected updated BigBlind 60, got %d", nh.PlayerUpdate.BigBlind)
+	}
+	if len(nh.PlayerUpdate.ActiveSeats) != 2 {
+		t.Fatalf("expected 2 ActiveSeats, got %v", nh.PlayerUpdate.ActiveSeats)
+	}
+
+	betUpd := waitFor(aliceWS, "BetUpdateT with NoTimer", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil && m.PlayerUpdate.Type == tableserver.BetUpdateT
+	})
+	if !betUpd.PlayerUpdate.NoTimer {
+		t.Fatalf("expected NoTimer=true in BetUpdateT")
+	}
+
+	// Fold whoever is acting to finish the hand
+	actingWS := aliceWS
+	if betUpd.PlayerUpdate.CurrentBetter == "DavePlay" {
+		actingWS = daveWS
+	}
+	_ = actingWS.WriteJSON(PlayerRequest{
+		Type:        RoundActionT,
+		RoundAction: model.RoundAction{ActionType: model.Fold},
+	})
+
+	ho := waitFor(aliceWS, "HandOverUpdateT", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil && m.PlayerUpdate.Type == tableserver.HandOverUpdateT
+	})
+	if len(ho.PlayerUpdate.Winners) == 0 || ho.PlayerUpdate.Winners[0].PotIndex != 0 {
+		t.Fatalf("expected winner with PotIndex 0, got %+v", ho.PlayerUpdate.Winners)
+	}
+
+	// Stand the losing player, wait for PlayStopped, then test Rebuy back to 4000
+	_ = actingWS.WriteJSON(PlayerRequest{
+		Type:        TableActionT,
+		TableAction: tableserver.TableAction{TableActionType: tableserver.Stand},
+	})
+	waitFor(actingWS, "PlayStopped after stand", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil &&
+			m.PlayerUpdate.Type == tableserver.StateUpdateT &&
+			m.PlayerUpdate.StateUpdate.PlayStopped
+	})
+	_ = actingWS.WriteJSON(PlayerRequest{
+		Type:        TableActionT,
+		TableAction: tableserver.TableAction{TableActionType: tableserver.Rebuy},
+	})
+	rebuyMsg := waitFor(actingWS, "Rebuy SetChipCount=4000", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil &&
+			m.PlayerUpdate.Type == tableserver.TableUpdateT &&
+			m.PlayerUpdate.TableAction.TableActionType == tableserver.SetChipCount &&
+			m.PlayerUpdate.TableAction.Amount == 4000
+	})
+	if rebuyMsg.PlayerUpdate.TableAction.Amount != 4000 {
+		t.Fatalf("expected rebuy to 4000, got %d", rebuyMsg.PlayerUpdate.TableAction.Amount)
+	}
+
+	_ = aliceWS.Close()
+	_ = daveWS.Close()
+	srv.Close()
+}
