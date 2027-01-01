@@ -64,6 +64,7 @@ type Client struct {
 	currentFunds       [model.MaxTableSize]int
 	myFunds            int
 	activeSeats        map[int]bool
+	revealedSeats      map[int]bool
 	checkCallAction    model.ActionType
 	minRaiseTo         int
 	maxBet             int
@@ -111,6 +112,7 @@ func makeClient() *Client {
 		document:           d,
 		client:             &http.Client{Jar: jar},
 		activeSeats:        make(map[int]bool),
+		revealedSeats:      make(map[int]bool),
 		loginButton:        d.Call("getElementById", "login_button"),
 		createTableButton:  d.Call("getElementById", "create_table_button"),
 		leaveTableButton:   d.Call("getElementById", "leave_table_button"),
@@ -551,21 +553,32 @@ func (c *Client) connect(tableName string) {
 	}
 	encodedTable := js.Global().Call("encodeURIComponent", tableName).String()
 
-	c.conn = js.Global().Get("WebSocket").New(protocol + "://" + host + pathname + "ws?table=" + encodedTable)
-	if c.conn.IsUndefined() {
+	ws := js.Global().Get("WebSocket").New(protocol + "://" + host + pathname + "ws?table=" + encodedTable)
+	c.conn = ws
+	if ws.IsUndefined() {
 		log.Println("Websocket connection is undefined.")
 		c.showLobby()
 		return
 	}
 
-	c.conn.Set("onopen", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+	ws.Set("onopen", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
 		return nil
 	}))
-	c.conn.Set("onmessage", js.FuncOf(c.onMessage))
-	c.conn.Set("onclose", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
-		log.Println("Websocket connection closed, returning to lobby")
+	ws.Set("onmessage", js.FuncOf(c.onMessage))
+	ws.Set("onclose", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+		if !c.conn.Equal(ws) {
+			return nil
+		}
+		code := 0
+		if len(args) > 0 && !args[0].IsUndefined() && !args[0].IsNull() {
+			code = args[0].Get("code").Int()
+		}
+		log.Println("Websocket connection closed, code:", code)
 		c.clearBetTimerLoop()
 		c.showLobby()
+		if code == 4001 {
+			c.setLobbyError("Disconnected: this poker table was opened in another browser tab. Click Join to take control back here.")
+		}
 		go func() {
 			c.getTables()
 			c.renderTables()
@@ -935,6 +948,7 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 				seat := c.document.Call("getElementById", fmt.Sprintf("seat_%d", i))
 				seat.Call("querySelector", ".sit_down_button").Get("classList").Call("add", "hidden")
 			}
+			c.refreshMyStackBadge()
 			c.refreshRebuyButton()
 		case tableserver.Stand:
 			if update.TableActionResponse.TableAction.Enabled {
@@ -1076,6 +1090,7 @@ func (c *Client) refreshTableInfo() {
 	}
 	infoEl.Set("textContent", fmt.Sprintf("Table: %s · Blinds $%d/$%d · Leader: ★ %s",
 		c.table.Name, bb/2, bb, c.table.AdminName))
+	c.refreshMyStackBadge()
 	pausedBadge := c.document.Call("getElementById", "table_paused_badge")
 	if !pausedBadge.IsNull() && !pausedBadge.IsUndefined() {
 		if c.table.Paused {
@@ -1084,6 +1099,27 @@ func (c *Client) refreshTableInfo() {
 			pausedBadge.Get("classList").Call("add", "hidden")
 		}
 	}
+}
+
+func (c *Client) refreshMyStackBadge() {
+	stackEl := c.document.Call("getElementById", "my_stack_badge")
+	if stackEl.IsNull() || stackEl.IsUndefined() {
+		return
+	}
+	if c.player == nil || c.table.Name == "" {
+		stackEl.Get("classList").Call("add", "hidden")
+		return
+	}
+	funds := c.myFunds
+	if c.sitting && c.player.SeatIndex >= 0 && c.player.SeatIndex < model.MaxTableSize {
+		funds = c.currentFunds[c.player.SeatIndex]
+	}
+	status := "Standing"
+	if c.sitting {
+		status = "Seated"
+	}
+	stackEl.Set("textContent", fmt.Sprintf("Your Stack: $%d (%s)", funds, status))
+	stackEl.Get("classList").Call("remove", "hidden")
 }
 
 func (c *Client) refreshLeaderUI() {
@@ -1644,6 +1680,7 @@ func (c *Client) handleTableUpdate(action tableserver.TableAction) {
 				break
 			}
 		}
+		c.refreshMyStackBadge()
 		c.refreshRebuyButton()
 	}
 }
@@ -1717,10 +1754,14 @@ func (c *Client) setSeatFolded(seatIndex int, folded bool) {
 }
 
 func (c *Client) renderSeatCards(seatIndex int, cards []poker.Card) {
+	if c.revealedSeats[seatIndex] {
+		return
+	}
 	seat := c.document.Call("getElementById", fmt.Sprintf("seat_%d", seatIndex))
 	if seat.IsNull() || seat.IsUndefined() {
 		return
 	}
+	c.revealedSeats[seatIndex] = true
 	seat.Get("classList").Call("remove", "folded")
 	cardsDiv := seat.Call("querySelector", ".seat-cards")
 	if cardsDiv.IsNull() || cardsDiv.IsUndefined() {
@@ -1756,6 +1797,7 @@ func (c *Client) renderRevealedHands(revealed map[int][]poker.Card) {
 }
 
 func (c *Client) clearAllSeatCards() {
+	c.revealedSeats = make(map[int]bool)
 	for i := 0; i < model.MaxTableSize; i++ {
 		seat := c.document.Call("getElementById", fmt.Sprintf("seat_%d", i))
 		if seat.IsNull() || seat.IsUndefined() {
@@ -1801,6 +1843,7 @@ func (c *Client) removePlayer(s int, showButton bool) {
 	c.currentBets[s] = 0
 	c.currentFunds[s] = 0
 	delete(c.activeSeats, s)
+	delete(c.revealedSeats, s)
 }
 
 func (c *Client) renderFullTable(table tableserver.SerializableTable) {
@@ -2385,4 +2428,5 @@ func (c *Client) renderFunds(funds []int) {
 			fundsDiv.Set("textContent", "")
 		}
 	}
+	c.refreshMyStackBadge()
 }
