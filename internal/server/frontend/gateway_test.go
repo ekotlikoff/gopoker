@@ -734,3 +734,99 @@ func TestRebuyTogglePreGameChipsAndCancelStand(t *testing.T) {
 	_ = guestWS.Close()
 	srv.Close()
 }
+
+func TestSecondTabSupersedesFirstWithoutSplittingUpdates(t *testing.T) {
+	_, srv := newTestGateway(t)
+
+	aliceCookie := loginTestUser(t, srv, "MultiTabAlice")
+	bobCookie := loginTestUser(t, srv, "MultiTabBob")
+
+	createReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/poker/tables",
+		strings.NewReader(`{"name":"TabGuardRoom"}`))
+	createReq.AddCookie(aliceCookie)
+	createResp, err := http.DefaultClient.Do(createReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 on createTable, got %d", createResp.StatusCode)
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/poker/ws?table=TabGuardRoom"
+	dial := func(cookie *http.Cookie) *websocket.Conn {
+		hdr := http.Header{}
+		hdr.Add("Cookie", cookie.Name+"="+cookie.Value)
+		hdr.Set("Origin", srv.URL)
+		c, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+		if err != nil {
+			t.Fatalf("WS dial failed: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		var initMsg ServerToPlayer
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if err := c.ReadJSON(&initMsg); err != nil {
+			t.Fatalf("initial FullUpdate read failed: %v", err)
+		}
+		return c
+	}
+
+	// Tab 1 connects for Alice
+	tab1 := dial(aliceCookie)
+
+	// Tab 2 connects for the same Alice session -> must supersede Tab 1 with close code 4001
+	tab2 := dial(aliceCookie)
+
+	_ = tab1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var closeErr error
+	for {
+		var dummy ServerToPlayer
+		if err := tab1.ReadJSON(&dummy); err != nil {
+			closeErr = err
+			break
+		}
+	}
+	if !websocket.IsCloseError(closeErr, wsCloseSuperseded) {
+		t.Fatalf("expected Tab 1 close code %d, got err: %v", wsCloseSuperseded, closeErr)
+	}
+
+	// Subsequent events (Bob joining & Alice sitting & chip edits) must ALL arrive on Tab 2 without splitting
+	bobWS := dial(bobCookie)
+	_ = tab2.WriteJSON(PlayerRequest{Type: TableActionT, TableAction: tableserver.TableAction{TableActionType: tableserver.Sit, Seat: 0}})
+	_ = tab2.WriteJSON(PlayerRequest{
+		Type: TableActionT,
+		TableAction: tableserver.TableAction{
+			TableActionType: tableserver.SetChipCount,
+			PlayerName:      "MultiTabAlice",
+			Amount:          3333,
+		},
+	})
+
+	deadline := time.Now().Add(3 * time.Second)
+	gotSit := false
+	gotChips := false
+	for !gotSit || !gotChips {
+		_ = tab2.SetReadDeadline(deadline)
+		var msg ServerToPlayer
+		if err := tab2.ReadJSON(&msg); err != nil {
+			t.Fatalf("Tab 2 missed expected updates (gotSit=%v gotChips=%v): %v", gotSit, gotChips, err)
+		}
+		if msg.Type == PlayerUpdateT && msg.PlayerUpdate != nil && msg.PlayerUpdate.Type == tableserver.TableUpdateT {
+			switch msg.PlayerUpdate.TableAction.TableActionType {
+			case tableserver.Sit:
+				if msg.PlayerUpdate.TableAction.PlayerName == "MultiTabAlice" {
+					gotSit = true
+				}
+			case tableserver.SetChipCount:
+				if msg.PlayerUpdate.TableAction.Amount == 3333 {
+					gotChips = true
+				}
+			}
+		}
+	}
+
+	_ = tab1.Close()
+	_ = tab2.Close()
+	_ = bobWS.Close()
+	srv.Close()
+}

@@ -255,6 +255,17 @@
             font-size: 11px;
         }
 
+        .my-stack-pill {
+            background: rgba(22, 163, 74, 0.22);
+            color: #fde68a;
+            border: 1px solid rgba(253, 230, 138, 0.45);
+            padding: 1px 8px;
+            border-radius: 999px;
+            font-weight: 700;
+            font-size: 12px;
+            white-space: nowrap;
+        }
+
         #table_controls {
             position: absolute;
             top: 12px;
@@ -965,6 +976,7 @@
     <div id="table_page" class="hidden">
         <div id="table_info_bar">
             <span id="table_info_text"></span>
+            <span id="my_stack_badge" class="my-stack-pill hidden"></span>
             <span id="table_paused_badge" class="hidden">PAUSED</span>
         </div>
 

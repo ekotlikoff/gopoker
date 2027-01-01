@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -38,6 +39,7 @@ const (
 	maxNameLength               = 32
 	wsMaxMessageBytes           = 16384
 	wsWriteWait                 = 10 * time.Second
+	wsCloseSuperseded           = 4001
 	// Time allowed to read the next pong message from the peer
 	pongWait = 30 * time.Second
 
@@ -139,12 +141,21 @@ func init() {
 }
 
 type (
+	wsSession struct {
+		conn     *websocket.Conn
+		stop     chan struct{}
+		done     chan struct{}
+		stopOnce sync.Once
+	}
+
 	// Gateway is the server that serves static files and proxies to the different
 	// backends
 	Gateway struct {
 		TableServer *tableserver.TableServer
 		BasePath    string
 		Port        int
+		connMu      sync.Mutex
+		activeConns map[*tableserver.Player]*wsSession
 	}
 
 	// Credentials for authentication
@@ -593,6 +604,46 @@ func (w *statusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return w.ResponseWriter.(http.Hijacker).Hijack()
 }
 
+func (s *wsSession) cancel() {
+	s.stopOnce.Do(func() {
+		close(s.stop)
+	})
+}
+
+func (gw *Gateway) registerWS(player *tableserver.Player, c *websocket.Conn) (*wsSession, *wsSession) {
+	curr := &wsSession{
+		conn: c,
+		stop: make(chan struct{}),
+		done: make(chan struct{}),
+	}
+	gw.connMu.Lock()
+	if gw.activeConns == nil {
+		gw.activeConns = make(map[*tableserver.Player]*wsSession)
+	}
+	prev := gw.activeConns[player]
+	gw.activeConns[player] = curr
+	gw.connMu.Unlock()
+	return curr, prev
+}
+
+func (gw *Gateway) unregisterWS(player *tableserver.Player, curr *wsSession) {
+	gw.connMu.Lock()
+	if gw.activeConns[player] == curr {
+		delete(gw.activeConns, player)
+	}
+	gw.connMu.Unlock()
+}
+
+func drainStalePlayerUpdates(player *tableserver.Player) {
+	for {
+		select {
+		case <-player.TableUpdateChan:
+		default:
+			return
+		}
+	}
+}
+
 // Websocket handles the /ws endpoint
 func (gw *Gateway) Websocket(w http.ResponseWriter, r *http.Request) {
 	player := GetSession(w, r)
@@ -636,18 +687,50 @@ func (gw *Gateway) Websocket(w http.ResponseWriter, r *http.Request) {
 	}
 	defer c.Close()
 
+	curr, prev := gw.registerWS(player, c)
+	defer func() {
+		gw.unregisterWS(player, curr)
+		close(curr.done)
+	}()
+
+	if prev != nil {
+		prev.cancel()
+		select {
+		case <-prev.done:
+		case <-time.After(500 * time.Millisecond):
+			_ = prev.conn.Close()
+			select {
+			case <-prev.done:
+			case <-time.After(1500 * time.Millisecond):
+			}
+		}
+		// Drop any buffered updates from before the takeover; writeLoop sends a fresh FullUpdateT immediately.
+		drainStalePlayerUpdates(player)
+	}
+
+	select {
+	case <-curr.stop:
+		_ = c.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(wsCloseSuperseded, "Connected in another tab"),
+			time.Now().Add(time.Second),
+		)
+		return
+	default:
+	}
+
 	waitc := make(chan struct{})
 	player.ClientConnectToPlayer()
 	defer player.ClientDisconnectFromPlayer()
 
 	go readLoop(c, player, gw.TableServer, sessionToken, waitc)
-	writeLoop(c, player, sessionToken, waitc)
+	writeLoop(c, player, sessionToken, waitc, curr.stop)
 	_ = c.Close()
 	<-waitc
 	log.Println("Websocketserver disconnecting from client: " + player.GetName())
 }
 
-func writeLoop(c *websocket.Conn, player *tableserver.Player, sessionToken string, waitc <-chan struct{}) {
+func writeLoop(c *websocket.Conn, player *tableserver.Player, sessionToken string, waitc <-chan struct{}, stop <-chan struct{}) {
 	update, err := player.NewFullUpdate()
 	if err != nil {
 		log.Println(err)
@@ -664,6 +747,13 @@ func writeLoop(c *websocket.Conn, player *tableserver.Player, sessionToken strin
 	for {
 		var update ServerToPlayer
 		select {
+		case <-stop:
+			_ = c.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(wsCloseSuperseded, "Connected in another tab"),
+				time.Now().Add(time.Second),
+			)
+			return
 		case <-waitc:
 			return
 		case u := <-player.TableUpdateChan:
