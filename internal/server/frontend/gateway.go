@@ -371,6 +371,7 @@ func (gw *Gateway) createTable(w http.ResponseWriter, r *http.Request) {
 		BigBlind         int    `json:"big_blind"`
 		StartingChips    int    `json:"starting_chips"`
 		TimeToBetSeconds *int   `json:"time_to_bet_seconds"`
+		AllowRebuy       *bool  `json:"allow_rebuy"`
 		Password         string `json:"password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -424,6 +425,9 @@ func (gw *Gateway) createTable(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Turn timer must be 0 (no timer) or between 10 and 120 seconds", http.StatusBadRequest)
 			return
 		}
+	}
+	if req.AllowRebuy != nil {
+		cfg.ModelConfig.AllowRebuy = *req.AllowRebuy
 	}
 	if len(req.Password) > 64 {
 		http.Error(w, "Table password must be at most 64 characters", http.StatusBadRequest)
@@ -704,7 +708,9 @@ func isAllowedWSTableAction(t tableserver.TableActionType) bool {
 		tableserver.Kick,
 		tableserver.TransferAdmin,
 		tableserver.UpdateBlinds,
-		tableserver.Rebuy:
+		tableserver.Rebuy,
+		tableserver.CancelStand,
+		tableserver.ToggleRebuy:
 		return true
 	default:
 		return false

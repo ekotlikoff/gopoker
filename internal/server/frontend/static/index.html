@@ -30,12 +30,17 @@
             transition: background-color 0.15s ease, transform 0.08s ease;
         }
 
-        button:hover {
+        button:hover:not(:disabled) {
             background: #f1f5f9;
         }
 
-        button:active {
+        button:active:not(:disabled) {
             transform: translateY(1px);
+        }
+
+        button:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
         }
 
         button.primary-btn {
@@ -44,7 +49,7 @@
             color: #fff;
         }
 
-        button.primary-btn:hover {
+        button.primary-btn:hover:not(:disabled) {
             background: #165934;
         }
 
@@ -54,7 +59,7 @@
             color: #fff;
         }
 
-        button.secondary-btn:hover {
+        button.secondary-btn:hover:not(:disabled) {
             background: #1d4ed8;
         }
 
@@ -64,7 +69,7 @@
             color: #fff;
         }
 
-        button.danger-btn:hover {
+        button.danger-btn:hover:not(:disabled) {
             background: #b91c1c;
         }
 
@@ -74,7 +79,7 @@
             color: #fff;
         }
 
-        button.gold-btn:hover {
+        button.gold-btn:hover:not(:disabled) {
             background: #b45309;
         }
 
@@ -168,6 +173,17 @@
             font-size: 12px;
             font-weight: 600;
             color: #475569;
+        }
+
+        .checkbox-field {
+            grid-column: 1 / -1;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding-top: 4px;
+            font-size: 13px;
+            font-weight: 600;
+            color: #334155;
         }
 
         #tables_list ul {
@@ -351,8 +367,12 @@
             pointer-events: none;
             z-index: 500;
             margin: 0;
-            transition: transform 380ms cubic-bezier(0.22, 1, 0.36, 1), opacity 380ms ease;
+            transition: transform 360ms cubic-bezier(0.22, 1, 0.36, 1), opacity 360ms ease;
             will-change: transform, opacity;
+        }
+
+        .flying-chips .chip-amount-pill {
+            display: none !important;
         }
 
         #community_cards {
@@ -386,6 +406,7 @@
             border-radius: 6px;
             border: 2px solid transparent;
             box-shadow: 0 2px 4px rgba(0, 0, 0, 0.22);
+            transition: box-shadow 0.25s ease, border-color 0.25s ease;
         }
 
         .seat-nameplate:empty,
@@ -399,7 +420,38 @@
 
         .seat.active-turn .seat-nameplate {
             border-color: #4ade80;
-            box-shadow: 0 0 10px rgba(74, 222, 128, 0.7);
+            box-shadow: 0 0 10px rgba(74, 222, 128, 0.75);
+        }
+
+        .seat.winner-seat .seat-nameplate {
+            border-color: #fbbf24;
+            box-shadow: 0 0 14px rgba(251, 191, 36, 0.95), 0 0 26px rgba(251, 191, 36, 0.45);
+        }
+
+        .win-float-badge {
+            position: absolute;
+            top: -26px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: rgba(21, 128, 61, 0.95);
+            color: #fef08a;
+            border: 1px solid #fbbf24;
+            border-radius: 999px;
+            padding: 2px 9px;
+            font-size: 12px;
+            font-weight: 800;
+            white-space: nowrap;
+            pointer-events: none;
+            z-index: 30;
+            box-shadow: 0 3px 10px rgba(0, 0, 0, 0.35);
+            animation: winFloatUp 1.55s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+        }
+
+        @keyframes winFloatUp {
+            0% { opacity: 0; transform: translate(-50%, 6px) scale(0.9); }
+            18% { opacity: 1; transform: translate(-50%, -6px) scale(1.06); }
+            75% { opacity: 1; transform: translate(-50%, -22px) scale(1); }
+            100% { opacity: 0; transform: translate(-50%, -34px) scale(0.96); }
         }
 
         .seat .player_name {
@@ -420,6 +472,37 @@
             color: #1e293b;
             margin-top: 2px;
             text-shadow: 0 1px 0 rgba(255, 255, 255, 0.8);
+        }
+
+        .action-badge {
+            display: inline-block;
+            margin-top: 3px;
+            padding: 1px 7px;
+            border-radius: 999px;
+            font-size: 10px;
+            font-weight: 800;
+            letter-spacing: 0.02em;
+            text-transform: uppercase;
+            color: #fff;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+        }
+
+        .action-badge.act-check { background: #475569; }
+        .action-badge.act-call { background: #2563eb; }
+        .action-badge.act-raise { background: #16a34a; }
+        .action-badge.act-allin { background: #d97706; }
+        .action-badge.act-fold { background: #64748b; }
+
+        .standing-badge {
+            display: inline-block;
+            margin-top: 3px;
+            padding: 1px 6px;
+            border-radius: 4px;
+            font-size: 10px;
+            font-weight: 700;
+            background: #fef3c7;
+            color: #92400e;
+            border: 1px solid #f59e0b;
         }
 
         .player-bet {
@@ -468,7 +551,21 @@
             border-radius: 3px;
             width: 100%;
             margin-top: 3px;
-            transition: width 0.25s linear;
+            transition: width 0.25s linear, background-color 0.25s ease;
+        }
+
+        .timer-bar.timer-warn {
+            background-color: #f59e0b;
+        }
+
+        .timer-bar.timer-urgent {
+            background-color: #ef4444;
+            animation: timerPulse 0.55s ease-in-out infinite alternate;
+        }
+
+        @keyframes timerPulse {
+            from { opacity: 1; }
+            to { opacity: 0.5; }
         }
 
         .seat .sit_down_button {
@@ -504,6 +601,24 @@
             color: #1e293b;
             box-shadow: 0 2px 5px rgba(0, 0, 0, 0.22);
             transition: transform 0.2s ease-in-out;
+        }
+
+        .card.deal-in {
+            animation: cardDealIn 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+        }
+
+        .card.flip-in {
+            animation: cardFlipIn 280ms ease-out both;
+        }
+
+        @keyframes cardDealIn {
+            from { opacity: 0; transform: translateY(-14px) scale(0.84); }
+            to { opacity: 1; transform: translateY(0) scale(1); }
+        }
+
+        @keyframes cardFlipIn {
+            0% { opacity: 0.4; transform: perspective(360px) rotateY(90deg) scale(0.92); }
+            100% { opacity: 1; transform: perspective(360px) rotateY(0deg) scale(1); }
         }
 
         .card .suit {
@@ -656,11 +771,11 @@
 
         .modal-content {
             background-color: #fff;
-            margin: 10% auto;
+            margin: 7% auto;
             padding: 20px 22px;
             border: 1px solid #cbd5e1;
             width: 90%;
-            max-width: 360px;
+            max-width: 390px;
             border-radius: 10px;
             text-align: left;
             position: relative;
@@ -687,6 +802,39 @@
             margin-bottom: 6px;
         }
 
+        .modal-toggle-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            font-size: 13px;
+            color: #1e293b;
+        }
+
+        .modal-toggle-row label {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            margin: 0;
+            font-size: 13px;
+            color: #1e293b;
+            cursor: pointer;
+        }
+
+        .status-pill {
+            font-size: 11px;
+            font-weight: 700;
+            padding: 2px 8px;
+            border-radius: 999px;
+            background: #dcfce7;
+            color: #166534;
+        }
+
+        .status-pill.disabled {
+            background: #fee2e2;
+            color: #991b1b;
+        }
+
         .modal-row {
             display: flex;
             gap: 8px;
@@ -696,6 +844,13 @@
         .modal-row input,
         .modal-row select {
             flex: 1;
+            min-width: 0;
+        }
+
+        .modal-hint {
+            font-size: 11px;
+            color: #b45309;
+            margin-top: 6px;
         }
 
         .modal-error {
@@ -767,7 +922,7 @@
                 <button id="create_table_button" class="primary-btn">Create Table</button>
             </div>
             <details id="game_settings_details">
-                <summary>Game Settings (Blinds, Stack, Timer, Password)</summary>
+                <summary>Game Settings (Blinds, Stack, Timer, Rebuys, Password)</summary>
                 <div class="settings-grid">
                     <div class="settings-field">
                         <label for="big_blind_input">Big Blind (SB is half)</label>
@@ -791,6 +946,10 @@
                         <label for="table_password_input">Table Password (optional)</label>
                         <input type="password" id="table_password_input" placeholder="Leave blank for open table" maxlength="64" autocomplete="new-password" />
                     </div>
+                    <label class="checkbox-field" for="allow_rebuy_checkbox">
+                        <input type="checkbox" id="allow_rebuy_checkbox" checked />
+                        Allow players to rebuy between hands
+                    </label>
                 </div>
             </details>
         </div>
@@ -817,12 +976,11 @@
             <button id="pause_game_button" class="hidden">Pause Game</button>
             <button id="unpause_game_button" class="primary-btn hidden">Unpause Game</button>
             <button id="stand_button" class="hidden">Stand</button>
+            <button id="cancel_stand_button" class="gold-btn hidden">Cancel Stand</button>
             <button id="leave_table_button">Leave Table</button>
         </div>
 
-        <div id="action_log">
-            <!-- Action messages will be appended here -->
-        </div>
+        <div id="action_log"></div>
 
         <div id="poker_table_container">
             <div class="poker-table-visual"></div>
@@ -833,34 +991,34 @@
 
             <!-- 10 Seats -->
             <div id="seat_0" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
-                <div class="player_funds"></div><div class="seat-cards"></div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+                <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
             </div>
             <div id="seat_1" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
-                <div class="player_funds"></div><div class="seat-cards"></div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+                <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
             </div>
             <div id="seat_2" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
-                <div class="player_funds"></div><div class="seat-cards"></div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+                <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
             </div>
             <div id="seat_3" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
-                <div class="player_funds"></div><div class="seat-cards"></div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+                <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
             </div>
             <div id="seat_4" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
-                <div class="player_funds"></div><div class="seat-cards"></div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+                <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
             </div>
             <div id="seat_5" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
-                <div class="player_funds"></div><div class="seat-cards"></div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+                <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
             </div>
             <div id="seat_6" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
-                <div class="player_funds"></div><div class="seat-cards"></div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+                <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
             </div>
             <div id="seat_7" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
-                <div class="player_funds"></div><div class="seat-cards"></div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+                <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
             </div>
             <div id="seat_8" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
-                <div class="player_funds"></div><div class="seat-cards"></div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+                <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
             </div>
             <div id="seat_9" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
-                <div class="player_funds"></div><div class="seat-cards"></div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+                <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
             </div>
 
             <div id="player_bet_0" class="player-bet"></div>
@@ -894,7 +1052,7 @@
         </div>
     </div>
 
-    <!-- Chip Count Modal (Leader when paused) -->
+    <!-- Chip Count Modal (shortcut when clicking player name pre-game or paused) -->
     <div id="chip_count_modal" class="modal hidden">
         <div class="modal-content">
             <span class="close-button">&times;</span>
@@ -926,6 +1084,26 @@
             <h2>Host Controls</h2>
 
             <div class="modal-section" style="margin-top: 8px; padding-top: 8px; border-top: none;">
+                <div class="modal-toggle-row">
+                    <label for="host_allow_rebuy_checkbox">
+                        <input type="checkbox" id="host_allow_rebuy_checkbox" checked />
+                        Allow Player Rebuys
+                    </label>
+                    <span id="host_rebuy_status" class="status-pill">Enabled</span>
+                </div>
+            </div>
+
+            <div class="modal-section">
+                <label for="host_chips_select">Set Player Chip Count</label>
+                <div class="modal-row">
+                    <select id="host_chips_select"></select>
+                    <input type="number" id="host_chips_input" min="0" max="1000000" placeholder="Chips" style="max-width: 100px;" />
+                    <button id="host_set_chips_button" class="primary-btn">Set</button>
+                </div>
+                <div id="host_chips_hint" class="modal-hint hidden">Pause the game first to edit chip counts during play.</div>
+            </div>
+
+            <div class="modal-section">
                 <label for="host_big_blind_input">Change Big Blind (applies next hand)</label>
                 <div class="modal-row">
                     <input type="number" id="host_big_blind_input" min="2" max="10000" step="2" value="20" />

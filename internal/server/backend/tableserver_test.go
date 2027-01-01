@@ -343,14 +343,16 @@ func TestSetChipCount(t *testing.T) {
 	p1, p2 := c.createTableWithTwoPlayers("test")
 	newAmount := 1234
 
-	// Fail to set chip count before table is started.
-	c.SetChipCount(p1, p2.GetName(), newAmount, true)
+	// Succeed setting chip count before table is started.
+	c.SetChipCount(p1, p2.GetName(), newAmount, false)
+	c.AssertUpdate(p1, TableUpdateT)
+	c.AssertUpdate(p2, TableUpdateT)
 
 	c.StartTable(p1, false)
 	c.AssertUpdate(p1, NewHandUpdateT)
 	c.AssertUpdate(p2, NewHandUpdateT)
 	table := c.ts.tables["test"]
-	if !table.playing {
+	if !table.IsPlaying() {
 		t.Error("table should be playing")
 	}
 	c.AssertUpdate(p2, BetUpdateT)

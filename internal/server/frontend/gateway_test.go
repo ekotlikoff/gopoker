@@ -601,3 +601,136 @@ func TestCustomConfigPasswordAndHostControls(t *testing.T) {
 	_ = daveWS.Close()
 	srv.Close()
 }
+
+func TestRebuyTogglePreGameChipsAndCancelStand(t *testing.T) {
+	_, srv := newTestGateway(t)
+
+	hostCookie := loginTestUser(t, srv, "HostChips")
+	guestCookie := loginTestUser(t, srv, "GuestChips")
+
+	// Create table with rebuys disabled initially
+	createReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/poker/tables",
+		strings.NewReader(`{"name":"ToggleRoom","big_blind":20,"starting_chips":2000,"allow_rebuy":false}`))
+	createReq.AddCookie(hostCookie)
+	createResp, err := http.DefaultClient.Do(createReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 on createTable, got %d", createResp.StatusCode)
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/poker/ws?table=ToggleRoom"
+	dial := func(cookie *http.Cookie) (*websocket.Conn, ServerToPlayer) {
+		hdr := http.Header{}
+		hdr.Add("Cookie", cookie.Name+"="+cookie.Value)
+		hdr.Set("Origin", srv.URL)
+		c, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+		if err != nil {
+			t.Fatalf("WS dial failed: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		var initMsg ServerToPlayer
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if err := c.ReadJSON(&initMsg); err != nil {
+			t.Fatalf("initial FullUpdate read failed: %v", err)
+		}
+		return c, initMsg
+	}
+
+	waitFor := func(ws *websocket.Conn, desc string, pred func(ServerToPlayer) bool) ServerToPlayer {
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			_ = ws.SetReadDeadline(deadline)
+			var msg ServerToPlayer
+			if err := ws.ReadJSON(&msg); err != nil {
+				t.Fatalf("timed out waiting for %s: %v", desc, err)
+			}
+			if pred(msg) {
+				return msg
+			}
+		}
+	}
+
+	hostWS, initHost := dial(hostCookie)
+	if initHost.PlayerUpdate.Table.TableConfig.ModelConfig.AllowRebuy {
+		t.Fatal("expected AllowRebuy=false in initial FullUpdate")
+	}
+	guestWS, _ := dial(guestCookie)
+
+	_ = hostWS.WriteJSON(PlayerRequest{Type: TableActionT, TableAction: tableserver.TableAction{TableActionType: tableserver.Sit, Seat: 0}})
+	_ = guestWS.WriteJSON(PlayerRequest{Type: TableActionT, TableAction: tableserver.TableAction{TableActionType: tableserver.Sit, Seat: 1}})
+	time.Sleep(80 * time.Millisecond)
+
+	// 1. Host edits guest chip count PRE-GAME (before Start) -> succeeds!
+	_ = hostWS.WriteJSON(PlayerRequest{
+		Type: TableActionT,
+		TableAction: tableserver.TableAction{
+			TableActionType: tableserver.SetChipCount,
+			PlayerName:      "GuestChips",
+			Amount:          500,
+		},
+	})
+	waitFor(guestWS, "pre-game SetChipCount=500", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil &&
+			m.PlayerUpdate.Type == tableserver.TableUpdateT &&
+			m.PlayerUpdate.TableAction.TableActionType == tableserver.SetChipCount &&
+			m.PlayerUpdate.TableAction.Amount == 500
+	})
+
+	// 2. Guest attempts Rebuy while AllowRebuy=false -> rejected!
+	_ = guestWS.WriteJSON(PlayerRequest{Type: TableActionT, TableAction: tableserver.TableAction{TableActionType: tableserver.Rebuy}})
+	rebuyErr := waitFor(guestWS, "Rebuy error when disabled", func(m ServerToPlayer) bool {
+		return m.Type == TableActionResponseT && m.TableActionResponse.TableAction.TableActionType == tableserver.Rebuy
+	})
+	if rebuyErr.TableActionResponse.Err == "" {
+		t.Fatal("expected error when rebuying with AllowRebuy=false")
+	}
+
+	// 3. Host enables rebuys via ToggleRebuy -> guest receives ToggleRebuy and can now rebuy to 2000
+	_ = hostWS.WriteJSON(PlayerRequest{
+		Type:        TableActionT,
+		TableAction: tableserver.TableAction{TableActionType: tableserver.ToggleRebuy, Enabled: true},
+	})
+	waitFor(guestWS, "ToggleRebuy=true", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil &&
+			m.PlayerUpdate.Type == tableserver.TableUpdateT &&
+			m.PlayerUpdate.TableAction.TableActionType == tableserver.ToggleRebuy &&
+			m.PlayerUpdate.TableAction.Enabled
+	})
+
+	_ = guestWS.WriteJSON(PlayerRequest{Type: TableActionT, TableAction: tableserver.TableAction{TableActionType: tableserver.Rebuy}})
+	waitFor(guestWS, "Rebuy SetChipCount=2000", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil &&
+			m.PlayerUpdate.Type == tableserver.TableUpdateT &&
+			m.PlayerUpdate.TableAction.TableActionType == tableserver.SetChipCount &&
+			m.PlayerUpdate.TableAction.Amount == 2000
+	})
+
+	// 4. Start hand, guest clicks Stand (pending), then CancelStand
+	_ = hostWS.WriteJSON(PlayerRequest{Type: TableActionT, TableAction: tableserver.TableAction{TableActionType: tableserver.Start}})
+	waitFor(guestWS, "NewHandUpdateT", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil && m.PlayerUpdate.Type == tableserver.NewHandUpdateT
+	})
+
+	_ = guestWS.WriteJSON(PlayerRequest{Type: TableActionT, TableAction: tableserver.TableAction{TableActionType: tableserver.Stand}})
+	standResp := waitFor(guestWS, "pending Stand response", func(m ServerToPlayer) bool {
+		return m.Type == TableActionResponseT && m.TableActionResponse.TableAction.TableActionType == tableserver.Stand
+	})
+	if !standResp.TableActionResponse.TableAction.Enabled {
+		t.Fatal("expected mid-hand Stand response to have Enabled=true (pending)")
+	}
+
+	_ = guestWS.WriteJSON(PlayerRequest{Type: TableActionT, TableAction: tableserver.TableAction{TableActionType: tableserver.CancelStand}})
+	waitFor(hostWS, "CancelStand broadcast", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil &&
+			m.PlayerUpdate.Type == tableserver.TableUpdateT &&
+			m.PlayerUpdate.TableAction.TableActionType == tableserver.CancelStand &&
+			m.PlayerUpdate.TableAction.PlayerName == "GuestChips"
+	})
+
+	_ = hostWS.Close()
+	_ = guestWS.Close()
+	srv.Close()
+}

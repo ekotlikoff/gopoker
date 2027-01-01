@@ -41,6 +41,11 @@ var (
 	strRanks = "23456789TJQKA"
 )
 
+type playerFundEntry struct {
+	Name  string
+	Funds int
+}
+
 type Client struct {
 	document           js.Value
 	client             *http.Client
@@ -49,6 +54,8 @@ type Client struct {
 	table              tableserver.SerializableTable
 	tables             []model.TableSummary
 	sitting            bool
+	pendingStand       bool
+	boardCount         int
 	bigBlind           int
 	defaultFunds       int
 	currentBet         int
@@ -67,6 +74,7 @@ type Client struct {
 	createTableButton  js.Value
 	leaveTableButton   js.Value
 	standButton        js.Value
+	cancelStandButton  js.Value
 	startGameButton    js.Value
 	pauseGameButton    js.Value
 	unpauseGameButton  js.Value
@@ -107,6 +115,7 @@ func makeClient() *Client {
 		createTableButton:  d.Call("getElementById", "create_table_button"),
 		leaveTableButton:   d.Call("getElementById", "leave_table_button"),
 		standButton:        d.Call("getElementById", "stand_button"),
+		cancelStandButton:  d.Call("getElementById", "cancel_stand_button"),
 		startGameButton:    d.Call("getElementById", "start_game_button"),
 		pauseGameButton:    d.Call("getElementById", "pause_game_button"),
 		unpauseGameButton:  d.Call("getElementById", "unpause_game_button"),
@@ -153,6 +162,7 @@ func (c *Client) initLobby() {
 	c.createTableButton.Set("onclick", js.FuncOf(c.createTable))
 	c.leaveTableButton.Set("onclick", js.FuncOf(c.leaveTable))
 	c.standButton.Set("onclick", js.FuncOf(c.stand))
+	c.cancelStandButton.Set("onclick", js.FuncOf(c.cancelStand))
 	c.startGameButton.Set("onclick", js.FuncOf(c.start))
 	c.pauseGameButton.Set("onclick", js.FuncOf(c.pause))
 	c.unpauseGameButton.Set("onclick", js.FuncOf(c.unpause))
@@ -210,6 +220,12 @@ func (c *Client) initLobby() {
 		c.hideHostControls()
 		return nil
 	}))
+	c.document.Call("getElementById", "host_allow_rebuy_checkbox").Set("onchange", js.FuncOf(c.submitToggleRebuy))
+	c.document.Call("getElementById", "host_chips_select").Set("onchange", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+		c.syncHostChipsInputForSelected()
+		return nil
+	}))
+	c.document.Call("getElementById", "host_set_chips_button").Set("onclick", js.FuncOf(c.submitHostSetChips))
 	c.document.Call("getElementById", "host_update_blinds_button").Set("onclick", js.FuncOf(c.submitUpdateBlinds))
 	c.document.Call("getElementById", "host_transfer_button").Set("onclick", js.FuncOf(c.submitTransferAdmin))
 	c.document.Call("getElementById", "host_kick_button").Set("onclick", js.FuncOf(c.submitKickPlayer))
@@ -418,6 +434,7 @@ func (c *Client) createTable(this js.Value, args []js.Value) interface{} {
 	stack, _ := strconv.Atoi(c.document.Call("getElementById", "starting_chips_input").Get("value").String())
 	timerSecs, _ := strconv.Atoi(c.document.Call("getElementById", "turn_timer_select").Get("value").String())
 	password := c.document.Call("getElementById", "table_password_input").Get("value").String()
+	allowRebuy := c.document.Call("getElementById", "allow_rebuy_checkbox").Get("checked").Bool()
 	c.setLobbyError("")
 
 	go func() {
@@ -426,6 +443,7 @@ func (c *Client) createTable(this js.Value, args []js.Value) interface{} {
 			"big_blind":           bb,
 			"starting_chips":      stack,
 			"time_to_bet_seconds": timerSecs,
+			"allow_rebuy":         allowRebuy,
 			"password":            password,
 		}
 		if _, err := c.postJSON("tables", payload); err != nil {
@@ -582,7 +600,8 @@ func (c *Client) startBetTimer(seat int) {
 		return
 	}
 	timerBar := seatEl.Call("querySelector", ".timer-bar")
-	timerBar.Get("classList").Call("remove", "hidden")
+	timerBar.Get("classList").Call("remove", "hidden", "timer-warn", "timer-urgent")
+	timerBar.Get("style").Set("width", "100%")
 	c.betTimer = js.Global().Call("setInterval", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
 		c.mutex.Lock()
 		now := time.Now()
@@ -593,15 +612,25 @@ func (c *Client) startBetTimer(seat int) {
 		timer := c.betTimer
 		c.mutex.Unlock()
 
-		var timerBarWidth float64
+		var pct float64
 		if rem > 0 {
-			timerBarWidth = 100 * float64(rem-el) / float64(rem)
+			pct = 100 * float64(rem-el) / float64(rem)
 		}
-		if timerBarWidth < 0 {
-			timerBarWidth = 0
+		if pct < 0 {
+			pct = 0
 		}
-		timerBar.Get("style").Set("width", fmt.Sprintf("%.1f%%", timerBarWidth))
-		if timerBarWidth <= 0 {
+		timerBar.Get("style").Set("width", fmt.Sprintf("%.1f%%", pct))
+		cl := timerBar.Get("classList")
+		if pct <= 25 {
+			cl.Call("remove", "timer-warn")
+			cl.Call("add", "timer-urgent")
+		} else if pct <= 50 {
+			cl.Call("remove", "timer-urgent")
+			cl.Call("add", "timer-warn")
+		} else {
+			cl.Call("remove", "timer-warn", "timer-urgent")
+		}
+		if pct <= 0 {
 			js.Global().Call("clearInterval", timer)
 		}
 		return nil
@@ -629,6 +658,7 @@ func (c *Client) stopBetTimer(seat int) {
 	}
 	timerBar := seatEl.Call("querySelector", ".timer-bar")
 	timerBar.Get("style").Set("width", "100%")
+	timerBar.Get("classList").Call("remove", "timer-warn", "timer-urgent")
 	timerBar.Get("classList").Call("add", "hidden")
 }
 
@@ -646,6 +676,68 @@ func (c *Client) clearActiveTurn() {
 		if !seatEl.IsNull() && !seatEl.IsUndefined() {
 			seatEl.Get("classList").Call("remove", "active-turn")
 		}
+	}
+}
+
+func (c *Client) clearWinnerHighlights() {
+	for i := 0; i < model.MaxTableSize; i++ {
+		seatEl := c.document.Call("getElementById", fmt.Sprintf("seat_%d", i))
+		if !seatEl.IsNull() && !seatEl.IsUndefined() {
+			seatEl.Get("classList").Call("remove", "winner-seat")
+		}
+	}
+}
+
+func (c *Client) setSeatActionBadge(seat int, label, styleClass string) {
+	seatEl := c.document.Call("getElementById", fmt.Sprintf("seat_%d", seat))
+	if seatEl.IsNull() || seatEl.IsUndefined() {
+		return
+	}
+	badge := seatEl.Call("querySelector", ".action-badge")
+	if badge.IsNull() || badge.IsUndefined() {
+		return
+	}
+	badge.Set("textContent", label)
+	badge.Set("className", "action-badge "+styleClass)
+}
+
+func (c *Client) clearActionBadges(keepFoldAndAllIn bool) {
+	for i := 0; i < model.MaxTableSize; i++ {
+		seatEl := c.document.Call("getElementById", fmt.Sprintf("seat_%d", i))
+		if seatEl.IsNull() || seatEl.IsUndefined() {
+			continue
+		}
+		badge := seatEl.Call("querySelector", ".action-badge")
+		if badge.IsNull() || badge.IsUndefined() {
+			continue
+		}
+		if keepFoldAndAllIn {
+			cl := badge.Get("classList")
+			if cl.Call("contains", "act-fold").Bool() || cl.Call("contains", "act-allin").Bool() {
+				continue
+			}
+		}
+		badge.Set("textContent", "")
+		badge.Set("className", "action-badge hidden")
+	}
+}
+
+func (c *Client) setSeatStandingPending(seat int, pending bool) {
+	if seat < 0 || seat >= model.MaxTableSize {
+		return
+	}
+	seatEl := c.document.Call("getElementById", fmt.Sprintf("seat_%d", seat))
+	if seatEl.IsNull() || seatEl.IsUndefined() {
+		return
+	}
+	badge := seatEl.Call("querySelector", ".standing-badge")
+	if badge.IsNull() || badge.IsUndefined() {
+		return
+	}
+	if pending {
+		badge.Get("classList").Call("remove", "hidden")
+	} else {
+		badge.Get("classList").Call("add", "hidden")
 	}
 }
 
@@ -671,9 +763,12 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 			c.renderFullTable(pu.Table)
 		case tableserver.NewHandUpdateT:
 			c.table.Playing = true
+			c.boardCount = 0
 			c.logAction("New hand dealt.")
 			c.clearAllSeatCards()
 			c.clearActiveTurn()
+			c.clearWinnerHighlights()
+			c.clearActionBadges(false)
 			c.document.Call("getElementById", "community_cards").Set("textContent", "")
 			c.document.Call("getElementById", "player_hand").Set("textContent", "")
 			c.renderDealer(pu.Dealer)
@@ -688,7 +783,8 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 				c.activeSeats[seatIdx] = true
 				c.renderSeatCardBacks(seatIdx)
 			}
-			c.renderBets(pu.CurrentBets)
+			c.currentBets = [model.MaxTableSize]int{}
+			c.renderBets(pu.CurrentBets, true)
 			c.renderPot(pu.Pot)
 			c.renderFunds(pu.CurrentFunds)
 			c.refreshLeaderUI()
@@ -715,6 +811,15 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 		case tableserver.StateUpdateT:
 			c.handleStateUpdate(pu.StateUpdate)
 		case tableserver.RoundUpdateT:
+			prevStreetBet := c.currentBet
+			prevSeatBet := 0
+			if pu.CurrentSeat >= 0 && pu.CurrentSeat < model.MaxTableSize {
+				prevSeatBet = c.currentBets[pu.CurrentSeat]
+			}
+			newSeatBet := prevSeatBet
+			if pu.CurrentSeat >= 0 && pu.CurrentSeat < len(pu.CurrentBets) {
+				newSeatBet = pu.CurrentBets[pu.CurrentSeat]
+			}
 			c.stopBetTimer(pu.CurrentSeat)
 			c.clearActiveTurn()
 			c.currentBet = pu.CurrentBet
@@ -724,6 +829,7 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 				c.logAction(fmt.Sprintf("%s folds.", pu.CurrentBetter))
 				delete(c.activeSeats, pu.CurrentSeat)
 				c.setSeatFolded(pu.CurrentSeat, true)
+				c.setSeatActionBadge(pu.CurrentSeat, "Fold", "act-fold")
 				c.flyBetSeatToPot(pu.CurrentSeat)
 				if c.player != nil && pu.CurrentBetter == c.player.Name {
 					c.document.Call("getElementById", "player_hand").Set("textContent", "")
@@ -731,19 +837,38 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 				}
 			case model.Check:
 				c.logAction(fmt.Sprintf("%s checks.", pu.CurrentBetter))
+				c.setSeatActionBadge(pu.CurrentSeat, "Check", "act-check")
 			case model.Call:
-				c.logAction(fmt.Sprintf("%s calls.", pu.CurrentBetter))
+				delta := newSeatBet - prevSeatBet
+				if delta > 0 {
+					c.logAction(fmt.Sprintf("%s calls $%d.", pu.CurrentBetter, delta))
+					c.setSeatActionBadge(pu.CurrentSeat, fmt.Sprintf("Call $%d", delta), "act-call")
+				} else {
+					c.logAction(fmt.Sprintf("%s calls.", pu.CurrentBetter))
+					c.setSeatActionBadge(pu.CurrentSeat, "Call", "act-call")
+				}
 			case model.Raise:
-				c.logAction(fmt.Sprintf("%s bets/raises to $%d.", pu.CurrentBetter, action.Bet))
+				if prevStreetBet == 0 {
+					c.logAction(fmt.Sprintf("%s bets $%d.", pu.CurrentBetter, action.Bet))
+					c.setSeatActionBadge(pu.CurrentSeat, fmt.Sprintf("Bet $%d", action.Bet), "act-raise")
+				} else {
+					c.logAction(fmt.Sprintf("%s raises to $%d.", pu.CurrentBetter, action.Bet))
+					c.setSeatActionBadge(pu.CurrentSeat, fmt.Sprintf("Raise $%d", action.Bet), "act-raise")
+				}
 			case model.AllIn:
 				c.logAction(fmt.Sprintf("%s is all-in ($%d).", pu.CurrentBetter, action.Bet))
+				c.setSeatActionBadge(pu.CurrentSeat, "All-In", "act-allin")
 			}
 
 			if pu.RoundDone && !pu.HandDone && action.ActionType != model.Fold {
-				c.renderBets(pu.CurrentBets)
-				c.flyAllBetsToPot()
+				c.renderBets(pu.CurrentBets, true)
+				// Briefly let the final call/bet chips settle before sweeping all street bets to pot
+				js.Global().Call("setTimeout", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+					c.flyAllBetsToPot()
+					return nil
+				}), 160)
 			} else if action.ActionType != model.Fold {
-				c.renderBets(pu.CurrentBets)
+				c.renderBets(pu.CurrentBets, true)
 			}
 			if len(pu.RevealedHands) > 0 {
 				c.renderRevealedHands(pu.RevealedHands)
@@ -754,6 +879,7 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 		case tableserver.DealUpdateT:
 			c.currentBet = 0
 			c.currentBets = [model.MaxTableSize]int{}
+			c.clearActionBadges(true)
 			c.renderCommunityCards(pu.Board)
 			if len(pu.RevealedHands) > 0 {
 				c.renderRevealedHands(pu.RevealedHands)
@@ -763,8 +889,14 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 			c.activeSeats = make(map[int]bool)
 			c.document.Call("getElementById", "player_controls").Get("classList").Call("add", "hidden")
 			for _, winner := range pu.Winners {
-				if winner.Winnings > 0 && len(winner.Player.Hole) > 0 {
-					c.renderSeatCards(winner.Player.SeatIndex, winner.Player.Hole)
+				if winner.Winnings > 0 {
+					seatEl := c.document.Call("getElementById", fmt.Sprintf("seat_%d", winner.Player.SeatIndex))
+					if !seatEl.IsNull() && !seatEl.IsUndefined() {
+						seatEl.Get("classList").Call("add", "winner-seat")
+					}
+					if len(winner.Player.Hole) > 0 {
+						c.renderSeatCards(winner.Player.SeatIndex, winner.Player.Hole)
+					}
 				}
 			}
 			delayMs := pu.TimeBetweenHands.Milliseconds() / 3
@@ -790,20 +922,33 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 		switch update.TableActionResponse.TableAction.TableActionType {
 		case tableserver.Sit:
 			c.sitting = true
+			c.pendingStand = false
 			if c.player != nil {
 				c.player.SeatIndex = update.TableActionResponse.TableAction.Seat
 				seat := c.document.Call("getElementById", fmt.Sprintf("seat_%d", c.player.SeatIndex))
 				seat.Call("querySelector", ".seat-nameplate").Get("classList").Call("add", "current-player")
 			}
 			c.standButton.Get("classList").Call("remove", "hidden")
+			c.cancelStandButton.Get("classList").Call("add", "hidden")
 			c.leaveTableButton.Get("classList").Call("add", "hidden")
 			for i := 0; i < model.MaxTableSize; i++ {
 				seat := c.document.Call("getElementById", fmt.Sprintf("seat_%d", i))
 				seat.Call("querySelector", ".sit_down_button").Get("classList").Call("add", "hidden")
 			}
 			c.refreshRebuyButton()
+		case tableserver.Stand:
+			if update.TableActionResponse.TableAction.Enabled {
+				c.pendingStand = true
+				c.standButton.Get("classList").Call("add", "hidden")
+				c.cancelStandButton.Get("classList").Call("remove", "hidden")
+				if c.player != nil {
+					c.setSeatStandingPending(c.player.SeatIndex, true)
+				}
+				c.logAction("You will stand up after this hand.")
+			}
 		case tableserver.Leave:
 			c.table = tableserver.SerializableTable{}
+			c.pendingStand = false
 			if !c.conn.IsUndefined() && !c.conn.IsNull() {
 				c.conn.Call("close")
 			} else {
@@ -830,8 +975,31 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 	return nil
 }
 
+func (c *Client) spawnWinFloatBadge(seatIndex, winnings int) {
+	if winnings <= 0 {
+		return
+	}
+	seatEl := c.document.Call("getElementById", fmt.Sprintf("seat_%d", seatIndex))
+	if seatEl.IsNull() || seatEl.IsUndefined() {
+		return
+	}
+	badge := c.document.Call("createElement", "div")
+	badge.Set("className", "win-float-badge")
+	badge.Set("textContent", fmt.Sprintf("+$%d", winnings))
+	seatEl.Call("appendChild", badge)
+
+	var removeFn js.Func
+	removeFn = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+		badge.Call("remove")
+		removeFn.Release()
+		return nil
+	})
+	js.Global().Call("setTimeout", removeFn, 1600)
+}
+
 func (c *Client) animateHandWinners(winners []model.Winner, currentFunds []int) {
 	winnerMap := make(map[string]int)
+	winnerSeatTotals := make(map[int]int)
 	playerMap := make(map[string]model.Player)
 	primaryWinnerSeat := -1
 	for _, w := range winners {
@@ -842,6 +1010,7 @@ func (c *Client) animateHandWinners(winners []model.Winner, currentFunds []int) 
 			primaryWinnerSeat = w.Player.SeatIndex
 		}
 		winnerMap[w.Player.Name] += w.Winnings
+		winnerSeatTotals[w.Player.SeatIndex] += w.Winnings
 		playerMap[w.Player.Name] = w.Player
 	}
 
@@ -885,9 +1054,12 @@ func (c *Client) animateHandWinners(winners []model.Winner, currentFunds []int) 
 
 	js.Global().Call("setTimeout", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
 		c.renderFunds(currentFunds)
+		for seatIdx, totalWin := range winnerSeatTotals {
+			c.spawnWinFloatBadge(seatIdx, totalWin)
+		}
 		c.refreshRebuyButton()
 		return nil
-	}), 420)
+	}), 380)
 }
 
 func (c *Client) refreshTableInfo() {
@@ -916,6 +1088,7 @@ func (c *Client) refreshTableInfo() {
 
 func (c *Client) refreshLeaderUI() {
 	isLeader := c.player != nil && c.table.AdminName != "" && c.player.Name == c.table.AdminName
+	canEditChips := isLeader && (!c.table.Playing || c.table.Paused)
 
 	c.startGameButton.Get("classList").Call("add", "hidden")
 	c.pauseGameButton.Get("classList").Call("add", "hidden")
@@ -948,7 +1121,7 @@ func (c *Client) refreshLeaderUI() {
 			} else {
 				star.Get("classList").Call("add", "hidden")
 			}
-			if isLeader && c.table.Paused {
+			if canEditChips {
 				pName := p.Name
 				playerNameEl.Set("onclick", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
 					c.showChipCountModal(pName)
@@ -966,11 +1139,14 @@ func (c *Client) refreshLeaderUI() {
 		}
 	}
 
+	if !c.hostControlsModal.Get("classList").Call("contains", "hidden").Bool() {
+		c.syncHostControlsModalState()
+	}
 	c.refreshTableInfo()
 }
 
 func (c *Client) refreshRebuyButton() {
-	if c.player == nil || c.defaultFunds <= 0 {
+	if c.player == nil || c.defaultFunds <= 0 || !c.table.TableConfig.ModelConfig.AllowRebuy {
 		c.rebuyButton.Get("classList").Call("add", "hidden")
 		return
 	}
@@ -1112,14 +1288,19 @@ func (c *Client) removeDealerChip() {
 	}
 }
 
-func (c *Client) renderBets(currentBets []int) {
+func (c *Client) renderBets(currentBets []int, animateIncrease bool) {
 	for i := 0; i < model.MaxTableSize; i++ {
 		bet := 0
 		if i < len(currentBets) {
 			bet = currentBets[i]
 		}
+		prev := c.currentBets[i]
 		c.currentBets[i] = bet
 		betDiv := c.document.Call("getElementById", fmt.Sprintf("player_bet_%d", i))
+		if animateIncrease && bet > prev {
+			seatEl := c.document.Call("getElementById", fmt.Sprintf("seat_%d", i))
+			c.flyAmountFromTo(bet-prev, seatEl, betDiv)
+		}
 		betDiv.Set("textContent", "")
 		if bet > 0 {
 			c.renderChipStack(betDiv, bet)
@@ -1127,13 +1308,7 @@ func (c *Client) renderBets(currentBets []int) {
 	}
 }
 
-func (c *Client) renderChipStack(container js.Value, amount int) {
-	if amount <= 0 {
-		return
-	}
-	wrap := c.document.Call("createElement", "div")
-	wrap.Set("className", "chip-stack-wrap")
-
+func (c *Client) buildChipCanvas(amount int) js.Value {
 	canvas := c.document.Call("createElement", "div")
 	canvas.Set("className", "chip-stack-canvas")
 
@@ -1179,7 +1354,16 @@ func (c *Client) renderChipStack(container js.Value, amount int) {
 
 	canvasWidth := 28 + col*15
 	canvas.Get("style").Set("width", fmt.Sprintf("%dpx", canvasWidth))
-	wrap.Call("appendChild", canvas)
+	return canvas
+}
+
+func (c *Client) renderChipStack(container js.Value, amount int) {
+	if amount <= 0 {
+		return
+	}
+	wrap := c.document.Call("createElement", "div")
+	wrap.Set("className", "chip-stack-wrap")
+	wrap.Call("appendChild", c.buildChipCanvas(amount))
 
 	pill := c.document.Call("createElement", "div")
 	pill.Set("className", "chip-amount-pill")
@@ -1189,38 +1373,21 @@ func (c *Client) renderChipStack(container js.Value, amount int) {
 	container.Call("appendChild", wrap)
 }
 
-func (c *Client) flyChips(fromEl js.Value, toEl js.Value, onDone func()) {
-	if fromEl.IsNull() || fromEl.IsUndefined() || toEl.IsNull() || toEl.IsUndefined() {
-		if onDone != nil {
-			onDone()
-		}
-		return
-	}
-	fromRect := fromEl.Call("getBoundingClientRect")
+func (c *Client) launchFlyingNode(node js.Value, fromLeft, fromTop, fw, fh float64, toEl js.Value, onDone func()) {
 	toRect := toEl.Call("getBoundingClientRect")
-	fw := fromRect.Get("width").Float()
-	fh := fromRect.Get("height").Float()
-	if fw <= 0 || fh <= 0 {
-		if onDone != nil {
-			onDone()
-		}
-		return
-	}
-
-	clone := fromEl.Call("cloneNode", true)
-	clone.Call("removeAttribute", "id")
-	clone.Set("className", "flying-chips")
-	style := clone.Get("style")
-	style.Set("left", fmt.Sprintf("%.1fpx", fromRect.Get("left").Float()))
-	style.Set("top", fmt.Sprintf("%.1fpx", fromRect.Get("top").Float()))
+	node.Call("removeAttribute", "id")
+	node.Set("className", "flying-chips")
+	style := node.Get("style")
+	style.Set("left", fmt.Sprintf("%.1fpx", fromLeft))
+	style.Set("top", fmt.Sprintf("%.1fpx", fromTop))
 	style.Set("width", fmt.Sprintf("%.1fpx", fw))
 	style.Set("height", fmt.Sprintf("%.1fpx", fh))
 	style.Set("transform", "translate3d(0px, 0px, 0px)")
 	style.Set("opacity", "1")
-	c.document.Get("body").Call("appendChild", clone)
+	c.document.Get("body").Call("appendChild", node)
 
-	dx := (toRect.Get("left").Float() + toRect.Get("width").Float()/2) - (fromRect.Get("left").Float() + fw/2)
-	dy := (toRect.Get("top").Float() + toRect.Get("height").Float()/2) - (fromRect.Get("top").Float() + fh/2)
+	dx := (toRect.Get("left").Float() + toRect.Get("width").Float()/2) - (fromLeft + fw/2)
+	dy := (toRect.Get("top").Float() + toRect.Get("height").Float()/2) - (fromTop + fh/2)
 
 	finished := false
 	cleanup := func() {
@@ -1228,7 +1395,7 @@ func (c *Client) flyChips(fromEl js.Value, toEl js.Value, onDone func()) {
 			return
 		}
 		finished = true
-		clone.Call("remove")
+		node.Call("remove")
 		if onDone != nil {
 			onDone()
 		}
@@ -1240,13 +1407,13 @@ func (c *Client) flyChips(fromEl js.Value, toEl js.Value, onDone func()) {
 		onEnd.Release()
 		return nil
 	})
-	clone.Call("addEventListener", "transitionend", onEnd)
+	node.Call("addEventListener", "transitionend", onEnd)
 
 	var raf1, raf2 js.Func
 	raf1 = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
 		raf2 = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
 			style.Set("transform", fmt.Sprintf("translate3d(%.1fpx, %.1fpx, 0px)", dx, dy))
-			style.Set("opacity", "0.88")
+			style.Set("opacity", "0.9")
 			raf2.Release()
 			return nil
 		})
@@ -1262,7 +1429,53 @@ func (c *Client) flyChips(fromEl js.Value, toEl js.Value, onDone func()) {
 		fallback.Release()
 		return nil
 	})
-	js.Global().Call("setTimeout", fallback, 480)
+	js.Global().Call("setTimeout", fallback, 440)
+}
+
+func (c *Client) flyChips(fromEl js.Value, toEl js.Value, onDone func()) {
+	if fromEl.IsNull() || fromEl.IsUndefined() || toEl.IsNull() || toEl.IsUndefined() {
+		if onDone != nil {
+			onDone()
+		}
+		return
+	}
+	// Clone only the chip canvas so the $amount pill text never slides with the chips.
+	source := fromEl.Call("querySelector", ".chip-stack-canvas")
+	if source.IsNull() || source.IsUndefined() {
+		source = fromEl
+	}
+	fromRect := source.Call("getBoundingClientRect")
+	fw := fromRect.Get("width").Float()
+	fh := fromRect.Get("height").Float()
+	if fw <= 0 || fh <= 0 {
+		if onDone != nil {
+			onDone()
+		}
+		return
+	}
+
+	clone := source.Call("cloneNode", true)
+	pills := clone.Call("querySelectorAll", ".chip-amount-pill")
+	for i := 0; i < pills.Length(); i++ {
+		pills.Index(i).Call("remove")
+	}
+	c.launchFlyingNode(clone, fromRect.Get("left").Float(), fromRect.Get("top").Float(), fw, fh, toEl, onDone)
+}
+
+func (c *Client) flyAmountFromTo(amount int, fromEl js.Value, toEl js.Value) {
+	if amount <= 0 || fromEl.IsNull() || fromEl.IsUndefined() || toEl.IsNull() || toEl.IsUndefined() {
+		return
+	}
+	fromRect := fromEl.Call("getBoundingClientRect")
+	if fromRect.Get("width").Float() <= 0 || fromRect.Get("height").Float() <= 0 {
+		return
+	}
+	canvas := c.buildChipCanvas(amount)
+	fw := 36.0
+	fh := 44.0
+	fromLeft := fromRect.Get("left").Float() + fromRect.Get("width").Float()/2 - fw/2
+	fromTop := fromRect.Get("top").Float() + fromRect.Get("height").Float()/2 - fh/2
+	c.launchFlyingNode(canvas, fromLeft, fromTop, fw, fh, toEl, nil)
 }
 
 func (c *Client) flyBetSeatToPot(seat int) {
@@ -1330,12 +1543,15 @@ func (c *Client) handleTableUpdate(action tableserver.TableAction) {
 		if action.PlayerName != "" {
 			c.table.Table.Standers[action.PlayerName] = model.NewPlayerWithFunds(action.PlayerName, prevFunds)
 		}
+		c.setSeatStandingPending(action.Seat, false)
 		if c.player != nil && action.PlayerName == c.player.Name {
 			c.myFunds = prevFunds
+			c.pendingStand = false
 			seat := c.document.Call("getElementById", fmt.Sprintf("seat_%d", c.player.SeatIndex))
 			seat.Call("querySelector", ".seat-nameplate").Get("classList").Call("remove", "current-player")
 			c.sitting = false
 			c.standButton.Get("classList").Call("add", "hidden")
+			c.cancelStandButton.Get("classList").Call("add", "hidden")
 			c.leaveTableButton.Get("classList").Call("remove", "hidden")
 			for i := 0; i < model.MaxTableSize; i++ {
 				sEl := c.document.Call("getElementById", fmt.Sprintf("seat_%d", i))
@@ -1347,6 +1563,16 @@ func (c *Client) handleTableUpdate(action tableserver.TableAction) {
 		c.removePlayer(action.Seat, !c.sitting)
 		c.refreshLeaderUI()
 		c.refreshRebuyButton()
+	case tableserver.CancelStand:
+		c.setSeatStandingPending(action.Seat, false)
+		if c.player != nil && action.PlayerName == c.player.Name {
+			c.pendingStand = false
+			c.cancelStandButton.Get("classList").Call("add", "hidden")
+			if c.sitting {
+				c.standButton.Get("classList").Call("remove", "hidden")
+			}
+			c.logAction("Stand-up request canceled.")
+		}
 	case tableserver.Start:
 		c.table.Playing = true
 		c.refreshLeaderUI()
@@ -1366,6 +1592,15 @@ func (c *Client) handleTableUpdate(action tableserver.TableAction) {
 		}
 		c.logAction(fmt.Sprintf("Blinds set to $%d/$%d (applies next hand).", action.Amount/2, action.Amount))
 		c.refreshTableInfo()
+	case tableserver.ToggleRebuy:
+		c.table.TableConfig.ModelConfig.AllowRebuy = action.Enabled
+		if action.Enabled {
+			c.logAction("Rebuys enabled by the host.")
+		} else {
+			c.logAction("Rebuys disabled by the host.")
+		}
+		c.syncRebuyToggleUI()
+		c.refreshRebuyButton()
 	case tableserver.Kick:
 		if c.player != nil && action.PlayerName == c.player.Name {
 			if !c.table.Playing {
@@ -1422,9 +1657,20 @@ func (c *Client) handleStateUpdate(stateUpdate tableserver.StateUpdate) {
 	if stateUpdate.PlayStopped {
 		c.table.Playing = false
 		c.table.Paused = false
+		c.boardCount = 0
+		c.pendingStand = false
 		c.activeSeats = make(map[int]bool)
 		c.clearAllSeatCards()
 		c.clearActiveTurn()
+		c.clearWinnerHighlights()
+		c.clearActionBadges(false)
+		for i := 0; i < model.MaxTableSize; i++ {
+			c.setSeatStandingPending(i, false)
+		}
+		c.cancelStandButton.Get("classList").Call("add", "hidden")
+		if c.sitting {
+			c.standButton.Get("classList").Call("remove", "hidden")
+		}
 		c.document.Call("getElementById", "community_cards").Set("textContent", "")
 		c.document.Call("getElementById", "player_hand").Set("textContent", "")
 		c.document.Call("getElementById", "player_controls").Get("classList").Call("add", "hidden")
@@ -1448,7 +1694,8 @@ func (c *Client) renderSeatCardBacks(seatIndex int) {
 	cardsDiv.Set("textContent", "")
 	for i := 0; i < 2; i++ {
 		back := c.document.Call("createElement", "div")
-		back.Set("className", "card mini back")
+		back.Set("className", "card mini back deal-in")
+		back.Get("style").Set("animationDelay", fmt.Sprintf("%dms", i*55))
 		cardsDiv.Call("appendChild", back)
 	}
 }
@@ -1480,9 +1727,10 @@ func (c *Client) renderSeatCards(seatIndex int, cards []poker.Card) {
 		return
 	}
 	cardsDiv.Set("textContent", "")
-	for _, card := range cards {
+	for idx, card := range cards {
 		cardDiv := c.document.Call("createElement", "div")
-		cardDiv.Set("className", "card mini")
+		cardDiv.Set("className", "card mini flip-in")
+		cardDiv.Get("style").Set("animationDelay", fmt.Sprintf("%dms", idx*80))
 		if card.Suit() == spade || card.Suit() == club {
 			cardDiv.Get("classList").Call("add", "black")
 		} else {
@@ -1526,14 +1774,19 @@ func (c *Client) removePlayer(s int, showButton bool) {
 		return
 	}
 	seat := c.document.Call("getElementById", fmt.Sprintf("seat_%d", s))
-	seat.Get("classList").Call("remove", "folded")
-	seat.Get("classList").Call("remove", "active-turn")
+	seat.Get("classList").Call("remove", "folded", "active-turn", "winner-seat")
 	nameplate := seat.Call("querySelector", ".seat-nameplate")
 	nameplate.Get("classList").Call("add", "empty")
 	nameplate.Get("classList").Call("remove", "current-player")
 	seat.Call("querySelector", ".leader-star").Get("classList").Call("add", "hidden")
 	seat.Call("querySelector", ".player_name").Set("textContent", "")
 	seat.Call("querySelector", ".player_funds").Set("textContent", "")
+	badge := seat.Call("querySelector", ".action-badge")
+	if !badge.IsNull() && !badge.IsUndefined() {
+		badge.Set("textContent", "")
+		badge.Set("className", "action-badge hidden")
+	}
+	c.setSeatStandingPending(s, false)
 	cardsDiv := seat.Call("querySelector", ".seat-cards")
 	if !cardsDiv.IsNull() && !cardsDiv.IsUndefined() {
 		cardsDiv.Set("textContent", "")
@@ -1552,14 +1805,19 @@ func (c *Client) removePlayer(s int, showButton bool) {
 
 func (c *Client) renderFullTable(table tableserver.SerializableTable) {
 	c.sitting = false
+	c.pendingStand = false
+	c.boardCount = 0
 	c.activeSeats = make(map[int]bool)
 	c.clearAllSeatCards()
 	c.clearActiveTurn()
+	c.clearWinnerHighlights()
+	c.clearActionBadges(false)
 	c.removeDealerChip()
 	c.document.Call("getElementById", "community_cards").Set("textContent", "")
 	c.document.Call("getElementById", "player_hand").Set("textContent", "")
 	c.document.Call("getElementById", "player_controls").Get("classList").Call("add", "hidden")
 	c.standButton.Get("classList").Call("add", "hidden")
+	c.cancelStandButton.Get("classList").Call("add", "hidden")
 	c.leaveTableButton.Get("classList").Call("remove", "hidden")
 
 	c.myFunds = table.TableConfig.ModelConfig.DefaultFunds
@@ -1576,6 +1834,7 @@ func (c *Client) renderFullTable(table tableserver.SerializableTable) {
 		nameplate := seat.Call("querySelector", ".seat-nameplate")
 		playerName := seat.Call("querySelector", ".player_name")
 		nameplate.Get("classList").Call("remove", "current-player")
+		c.setSeatStandingPending(i, false)
 		sitButton := seat.Call("querySelector", ".sit_down_button")
 		sitButton.Set("onclick", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
 			c.sit(seatIndex)
@@ -1588,10 +1847,14 @@ func (c *Client) renderFullTable(table tableserver.SerializableTable) {
 			nameplate.Get("classList").Call("remove", "empty")
 			playerName.Set("textContent", player.Name)
 			sitButton.Get("classList").Call("add", "hidden")
+			if player.WantToStandUp {
+				c.setSeatStandingPending(i, true)
+			}
 			if c.player != nil && c.player.Name == player.Name {
 				c.sitting = true
 				c.player.SeatIndex = i
 				c.myFunds = player.Funds
+				c.pendingStand = player.WantToStandUp
 				nameplate.Get("classList").Call("add", "current-player")
 				if len(player.Hole) > 0 {
 					c.renderHoleCards(player.Hole)
@@ -1612,7 +1875,7 @@ func (c *Client) renderFullTable(table tableserver.SerializableTable) {
 		}
 	}
 
-	c.renderBets(bets)
+	c.renderBets(bets, false)
 	if table.Table.Hand != nil {
 		c.renderCommunityCards(table.Table.Hand.Board)
 		c.renderPot(table.Table.Hand.Pot)
@@ -1642,7 +1905,13 @@ func (c *Client) renderFullTable(table tableserver.SerializableTable) {
 	}
 
 	if c.sitting {
-		c.standButton.Get("classList").Call("remove", "hidden")
+		if c.pendingStand {
+			c.standButton.Get("classList").Call("add", "hidden")
+			c.cancelStandButton.Get("classList").Call("remove", "hidden")
+		} else {
+			c.standButton.Get("classList").Call("remove", "hidden")
+			c.cancelStandButton.Get("classList").Call("add", "hidden")
+		}
 		c.leaveTableButton.Get("classList").Call("add", "hidden")
 		for i := 0; i < model.MaxTableSize; i++ {
 			seat := c.document.Call("getElementById", fmt.Sprintf("seat_%d", i))
@@ -1650,6 +1919,7 @@ func (c *Client) renderFullTable(table tableserver.SerializableTable) {
 		}
 	}
 
+	c.syncRebuyToggleUI()
 	c.refreshLeaderUI()
 	c.refreshRebuyButton()
 }
@@ -1714,6 +1984,38 @@ func (c *Client) hideChipCountModal() {
 	c.chipCountModal.Get("classList").Call("add", "hidden")
 }
 
+func (c *Client) allTablePlayersWithFunds() []playerFundEntry {
+	seen := make(map[string]bool)
+	var list []playerFundEntry
+	for i, p := range c.table.Table.Players {
+		if p != nil && p.Name != "" && !seen[p.Name] {
+			seen[p.Name] = true
+			funds := c.currentFunds[i]
+			if funds == 0 && p.Funds > 0 {
+				funds = p.Funds
+			}
+			list = append(list, playerFundEntry{Name: p.Name, Funds: funds})
+		}
+	}
+	for name, p := range c.table.Table.Standers {
+		if name != "" && !seen[name] {
+			seen[name] = true
+			funds := c.defaultFunds
+			if p != nil {
+				funds = p.Funds
+			}
+			list = append(list, playerFundEntry{Name: name, Funds: funds})
+		}
+	}
+	if c.player != nil && c.player.Name != "" && !seen[c.player.Name] {
+		list = append(list, playerFundEntry{Name: c.player.Name, Funds: c.myFunds})
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].Name < list[j].Name
+	})
+	return list
+}
+
 func (c *Client) otherTablePlayerNames() []string {
 	seen := make(map[string]bool)
 	var names []string
@@ -1754,6 +2056,65 @@ func (c *Client) populateSelect(selectEl js.Value, names []string) {
 	}
 }
 
+func (c *Client) syncRebuyToggleUI() {
+	cb := c.document.Call("getElementById", "host_allow_rebuy_checkbox")
+	status := c.document.Call("getElementById", "host_rebuy_status")
+	allow := c.table.TableConfig.ModelConfig.AllowRebuy
+	if !cb.IsNull() && !cb.IsUndefined() {
+		cb.Set("checked", allow)
+	}
+	if !status.IsNull() && !status.IsUndefined() {
+		if allow {
+			status.Set("textContent", "Enabled")
+			status.Get("classList").Call("remove", "disabled")
+		} else {
+			status.Set("textContent", "Disabled")
+			status.Get("classList").Call("add", "disabled")
+		}
+	}
+}
+
+func (c *Client) syncHostChipsInputForSelected() {
+	sel := c.document.Call("getElementById", "host_chips_select")
+	inp := c.document.Call("getElementById", "host_chips_input")
+	target := sel.Get("value").String()
+	for _, entry := range c.allTablePlayersWithFunds() {
+		if entry.Name == target {
+			inp.Set("value", entry.Funds)
+			return
+		}
+	}
+}
+
+func (c *Client) syncHostControlsModalState() {
+	c.syncRebuyToggleUI()
+
+	chipsSel := c.document.Call("getElementById", "host_chips_select")
+	prevSelected := chipsSel.Get("value").String()
+	chipsSel.Set("textContent", "")
+	entries := c.allTablePlayersWithFunds()
+	for _, entry := range entries {
+		opt := c.document.Call("createElement", "option")
+		opt.Set("value", entry.Name)
+		opt.Set("textContent", fmt.Sprintf("%s ($%d)", entry.Name, entry.Funds))
+		chipsSel.Call("appendChild", opt)
+	}
+	if prevSelected != "" {
+		chipsSel.Set("value", prevSelected)
+	}
+	c.syncHostChipsInputForSelected()
+
+	canEditChips := !c.table.Playing || c.table.Paused
+	setBtn := c.document.Call("getElementById", "host_set_chips_button")
+	hint := c.document.Call("getElementById", "host_chips_hint")
+	setBtn.Set("disabled", !canEditChips || len(entries) == 0)
+	if canEditChips {
+		hint.Get("classList").Call("add", "hidden")
+	} else {
+		hint.Get("classList").Call("remove", "hidden")
+	}
+}
+
 func (c *Client) openHostControls(this js.Value, args []js.Value) interface{} {
 	bb := c.table.TableConfig.ModelConfig.MinBet
 	if bb <= 0 {
@@ -1763,12 +2124,46 @@ func (c *Client) openHostControls(this js.Value, args []js.Value) interface{} {
 	others := c.otherTablePlayerNames()
 	c.populateSelect(c.document.Call("getElementById", "host_transfer_select"), others)
 	c.populateSelect(c.document.Call("getElementById", "host_kick_select"), others)
+	c.syncHostControlsModalState()
 	c.hostControlsModal.Get("classList").Call("remove", "hidden")
 	return nil
 }
 
 func (c *Client) hideHostControls() {
 	c.hostControlsModal.Get("classList").Call("add", "hidden")
+}
+
+func (c *Client) submitToggleRebuy(this js.Value, args []js.Value) interface{} {
+	enabled := c.document.Call("getElementById", "host_allow_rebuy_checkbox").Get("checked").Bool()
+	c.send(gateway.PlayerRequest{
+		Type: gateway.TableActionT,
+		TableAction: tableserver.TableAction{
+			TableActionType: tableserver.ToggleRebuy,
+			TableName:       c.table.Name,
+			Enabled:         enabled,
+		},
+	})
+	return nil
+}
+
+func (c *Client) submitHostSetChips(this js.Value, args []js.Value) interface{} {
+	target := c.document.Call("getElementById", "host_chips_select").Get("value").String()
+	amount, err := strconv.Atoi(c.document.Call("getElementById", "host_chips_input").Get("value").String())
+	if target == "" || err != nil || amount < 0 || amount > 1000000 {
+		c.logAction("Chip count must be between 0 and 1000000.")
+		return nil
+	}
+	c.send(gateway.PlayerRequest{
+		Type: gateway.TableActionT,
+		TableAction: tableserver.TableAction{
+			TableActionType: tableserver.SetChipCount,
+			TableName:       c.table.Name,
+			PlayerName:      target,
+			Amount:          amount,
+		},
+	})
+	c.hideHostControls()
+	return nil
 }
 
 func (c *Client) submitUpdateBlinds(this js.Value, args []js.Value) interface{} {
@@ -1857,6 +2252,11 @@ func (c *Client) stand(this js.Value, args []js.Value) interface{} {
 	return nil
 }
 
+func (c *Client) cancelStand(this js.Value, args []js.Value) interface{} {
+	c.send(gateway.PlayerRequest{Type: gateway.TableActionT, TableAction: tableserver.TableAction{TableActionType: tableserver.CancelStand, TableName: c.table.Name}})
+	return nil
+}
+
 func (c *Client) checkOrCall(this js.Value, args []js.Value) interface{} {
 	c.send(gateway.PlayerRequest{Type: gateway.RoundActionT, RoundAction: model.RoundAction{ActionType: c.checkCallAction}})
 	return nil
@@ -1905,17 +2305,27 @@ func (c *Client) leaveTable(this js.Value, args []js.Value) interface{} {
 func (c *Client) renderHoleCards(cards []poker.Card) {
 	playerHand := c.document.Call("getElementById", "player_hand")
 	playerHand.Set("textContent", "")
-	for _, card := range cards {
-		playerHand.Call("appendChild", c.buildCardEl(card))
+	for idx, card := range cards {
+		el := c.buildCardEl(card)
+		el.Get("classList").Call("add", "deal-in")
+		el.Get("style").Set("animationDelay", fmt.Sprintf("%dms", idx*70))
+		playerHand.Call("appendChild", el)
 	}
 }
 
 func (c *Client) renderCommunityCards(cards []poker.Card) {
 	communityCardsDiv := c.document.Call("getElementById", "community_cards")
-	communityCardsDiv.Set("textContent", "")
-	for _, card := range cards {
-		communityCardsDiv.Call("appendChild", c.buildCardEl(card))
+	if len(cards) == 0 || len(cards) < c.boardCount {
+		communityCardsDiv.Set("textContent", "")
+		c.boardCount = 0
 	}
+	for i := c.boardCount; i < len(cards); i++ {
+		el := c.buildCardEl(cards[i])
+		el.Get("classList").Call("add", "deal-in")
+		el.Get("style").Set("animationDelay", fmt.Sprintf("%dms", (i-c.boardCount)*70))
+		communityCardsDiv.Call("appendChild", el)
+	}
+	c.boardCount = len(cards)
 }
 
 func (c *Client) buildCardEl(card poker.Card) js.Value {

@@ -43,6 +43,10 @@ const (
 	UpdateBlinds
 	// Rebuy tops up a player's chips to the table starting stack when not active in a hand.
 	Rebuy
+	// CancelStand cancels a player's pending stand-up request before the next hand.
+	CancelStand
+	// ToggleRebuy lets the table leader enable or disable player rebuys.
+	ToggleRebuy
 
 	defaultBigBlind         = 20
 	defaultStartingChips    = 2000
@@ -218,6 +222,7 @@ type (
 		TableConfig     TableConfig     `json:"tableConfig,omitempty"`
 		PlayerName      string          `json:"playerName,omitempty"`
 		Amount          int             `json:"amount,omitempty"`
+		Enabled         bool            `json:"enabled,omitempty"`
 		Password        string          `json:"-"`
 		player          *Player
 	}
@@ -243,6 +248,7 @@ func DefaultTableConfig() TableConfig {
 		ModelConfig: model.TableConfig{
 			MinBet:       defaultBigBlind,
 			DefaultFunds: defaultStartingChips,
+			AllowRebuy:   true,
 		},
 	}
 }
@@ -496,6 +502,9 @@ func (ts *TableServer) Serve() {
 				err = errors.New("player is not at a table")
 			} else if t.IsPlaying() {
 				a.player.StandUp()
+				a.Enabled = true
+				a.Seat = a.player.GetSeat()
+				a.PlayerName = a.player.GetName()
 			} else {
 				err = a.player.StandNow()
 				if err == nil {
@@ -621,7 +630,7 @@ func (ts *TableServer) Serve() {
 			table, ok := ts.tables[a.TableName]
 			if !ok {
 				err = fmt.Errorf("table %s not found", a.TableName)
-			} else if !table.isPaused() {
+			} else if table.IsPlaying() && !table.isPaused() {
 				err = fmt.Errorf("cannot set chip count while table is unpaused")
 			} else if table.getAdminName() != a.player.GetName() {
 				err = fmt.Errorf("only the admin can set chip counts")
@@ -742,6 +751,33 @@ func (ts *TableServer) Serve() {
 				}
 			}
 			ts.mutex.Unlock()
+		case CancelStand:
+			ts.mutex.Lock()
+			t := a.player.GetTable()
+			if t == nil {
+				err = errors.New("player is not at a table")
+			} else {
+				a.player.CancelStand()
+				a.Seat = a.player.GetSeat()
+				a.PlayerName = a.player.GetName()
+				t.sendPlayerUpdates(newTableUpdate(a))
+			}
+			ts.mutex.Unlock()
+		case ToggleRebuy:
+			ts.mutex.Lock()
+			table, ok := ts.tables[a.TableName]
+			if !ok {
+				err = fmt.Errorf("table %q not found", a.TableName)
+			} else if table.getAdminName() != a.player.GetName() {
+				err = errors.New("only the table leader can toggle rebuys")
+			} else {
+				table.table.SetAllowRebuy(a.Enabled)
+				table.mutex.Lock()
+				table.tableConfig.ModelConfig.AllowRebuy = a.Enabled
+				table.mutex.Unlock()
+				table.sendPlayerUpdates(newTableUpdate(a))
+			}
+			ts.mutex.Unlock()
 		case Refresh:
 			update, uErr := a.player.NewFullUpdate()
 			if uErr != nil {
@@ -783,6 +819,13 @@ func (p *Player) StandUp() {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 	p.playerModel.StandUp()
+}
+
+// CancelStand clears a pending stand-up request.
+func (p *Player) CancelStand() {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	p.playerModel.CancelStand()
 }
 
 // WantsToStandUp returns whether the player wants to stand up.
@@ -1498,6 +1541,10 @@ func (t TableActionType) String() string {
 		return "UpdateBlinds"
 	case Rebuy:
 		return "Rebuy"
+	case CancelStand:
+		return "CancelStand"
+	case ToggleRebuy:
+		return "ToggleRebuy"
 	default:
 		return "Unknown"
 	}
