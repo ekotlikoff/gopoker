@@ -95,6 +95,9 @@ type Client struct {
 	chipCountModal     js.Value
 	passwordModal      js.Value
 	hostControlsModal  js.Value
+	lobbyPollTimer     js.Value
+	inLobby            bool
+	logUserToggled     bool
 	mutex              sync.Mutex
 }
 
@@ -231,6 +234,49 @@ func (c *Client) initLobby() {
 	c.document.Call("getElementById", "host_update_blinds_button").Set("onclick", js.FuncOf(c.submitUpdateBlinds))
 	c.document.Call("getElementById", "host_transfer_button").Set("onclick", js.FuncOf(c.submitTransferAdmin))
 	c.document.Call("getElementById", "host_kick_button").Set("onclick", js.FuncOf(c.submitKickPlayer))
+
+	// Lobby manual refresh & Activity Log drawer toggles
+	refreshBtn := c.document.Call("getElementById", "refresh_tables_button")
+	if !refreshBtn.IsNull() && !refreshBtn.IsUndefined() {
+		refreshBtn.Set("onclick", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+			go c.refreshLobbyTables()
+			return nil
+		}))
+	}
+	toggleLogBtn := c.document.Call("getElementById", "toggle_log_button")
+	if !toggleLogBtn.IsNull() && !toggleLogBtn.IsUndefined() {
+		toggleLogBtn.Set("onclick", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+			c.toggleActionLog()
+			return nil
+		}))
+	}
+	closeLogBtn := c.document.Call("getElementById", "close_log_button")
+	if !closeLogBtn.IsNull() && !closeLogBtn.IsUndefined() {
+		closeLogBtn.Set("onclick", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+			c.setActionLogVisible(false, true)
+			return nil
+		}))
+	}
+
+	wasWide := js.Global().Get("innerWidth").Float() >= 1024
+	js.Global().Call("addEventListener", "resize", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+		c.scaleTableToViewport()
+		isWide := js.Global().Get("innerWidth").Float() >= 1024
+		if isWide != wasWide {
+			wasWide = isWide
+			c.logUserToggled = false
+			c.applyResponsiveLogDefault()
+		} else if !c.logUserToggled {
+			c.applyResponsiveLogDefault()
+		}
+		return nil
+	}))
+	c.document.Call("addEventListener", "visibilitychange", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+		if !c.document.Get("hidden").Bool() && c.isInLobby() {
+			go c.refreshLobbyTables()
+		}
+		return nil
+	}))
 }
 
 func (c *Client) readInviteParam() string {
@@ -332,16 +378,133 @@ func (c *Client) getSession() bool {
 	return true
 }
 
+func (c *Client) isInLobby() bool {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	return c.inLobby
+}
+
+func (c *Client) refreshLobbyTables() {
+	c.getTables()
+	c.renderTables()
+}
+
+func (c *Client) startLobbyPolling() {
+	c.mutex.Lock()
+	c.inLobby = true
+	if !c.lobbyPollTimer.IsUndefined() && !c.lobbyPollTimer.IsNull() {
+		js.Global().Call("clearInterval", c.lobbyPollTimer)
+	}
+	c.lobbyPollTimer = js.Global().Call("setInterval", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+		if c.isInLobby() && !c.document.Get("hidden").Bool() {
+			go c.refreshLobbyTables()
+		}
+		return nil
+	}), 5000)
+	c.mutex.Unlock()
+}
+
+func (c *Client) stopLobbyPolling() {
+	c.mutex.Lock()
+	c.inLobby = false
+	if !c.lobbyPollTimer.IsUndefined() && !c.lobbyPollTimer.IsNull() {
+		js.Global().Call("clearInterval", c.lobbyPollTimer)
+		c.lobbyPollTimer = js.Undefined()
+	}
+	c.mutex.Unlock()
+}
+
+func (c *Client) setActionLogVisible(visible, userTriggered bool) {
+	if userTriggered {
+		c.logUserToggled = true
+	}
+	wrap := c.document.Call("getElementById", "action_log_wrap")
+	if wrap.IsNull() || wrap.IsUndefined() {
+		return
+	}
+	if visible {
+		wrap.Get("classList").Call("remove", "hidden")
+	} else {
+		wrap.Get("classList").Call("add", "hidden")
+	}
+}
+
+func (c *Client) toggleActionLog() {
+	wrap := c.document.Call("getElementById", "action_log_wrap")
+	if wrap.IsNull() || wrap.IsUndefined() {
+		return
+	}
+	isHidden := wrap.Get("classList").Call("contains", "hidden").Bool()
+	c.setActionLogVisible(isHidden, true)
+}
+
+func (c *Client) applyResponsiveLogDefault() {
+	winW := js.Global().Get("innerWidth").Float()
+	c.setActionLogVisible(winW >= 1024, false)
+}
+
+func (c *Client) scaleTableToViewport() {
+	scaleBox := c.document.Call("getElementById", "table_scale_box")
+	container := c.document.Call("getElementById", "poker_table_container")
+	if scaleBox.IsNull() || scaleBox.IsUndefined() || container.IsNull() || container.IsUndefined() {
+		return
+	}
+	const baseW = 740.0
+	const baseH = 460.0
+	winW := js.Global().Get("innerWidth").Float()
+	winH := js.Global().Get("innerHeight").Float()
+	if winW <= 0 || winH <= 0 {
+		return
+	}
+
+	topH := 56.0
+	topBar := c.document.Call("getElementById", "table_top_bar")
+	if !topBar.IsNull() && !topBar.IsUndefined() {
+		if h := topBar.Call("getBoundingClientRect").Get("height").Float(); h > 0 {
+			topH = h
+		}
+	}
+	bottomReserve := 112.0
+	if winW <= 720 {
+		bottomReserve = 140.0
+	}
+	availW := winW - 16.0
+	availH := winH - topH - bottomReserve
+	if availH < 200 {
+		availH = 200
+	}
+
+	scale := availW / baseW
+	if hScale := availH / baseH; hScale < scale {
+		scale = hScale
+	}
+	if scale > 1.0 {
+		scale = 1.0
+	}
+	if scale < 0.42 {
+		scale = 0.42
+	}
+
+	scaleBox.Get("style").Set("width", fmt.Sprintf("%.1fpx", baseW*scale))
+	scaleBox.Get("style").Set("height", fmt.Sprintf("%.1fpx", baseH*scale))
+	container.Get("style").Set("transform", fmt.Sprintf("scale(%.4f)", scale))
+}
+
 func (c *Client) showLobby() {
 	c.document.Call("getElementById", "lobby_page").Set("className", "")
 	c.document.Call("getElementById", "table_page").Set("className", "hidden")
 	c.hideHostControls()
 	c.hideChipCountModal()
+	c.startLobbyPolling()
 }
 
 func (c *Client) showTable() {
+	c.stopLobbyPolling()
 	c.document.Call("getElementById", "lobby_page").Set("className", "hidden")
 	c.document.Call("getElementById", "table_page").Set("className", "")
+	c.logUserToggled = false
+	c.applyResponsiveLogDefault()
+	c.scaleTableToViewport()
 }
 
 func (c *Client) getTables() {
@@ -614,23 +777,17 @@ func (c *Client) startBetTimer(seat int) {
 	}
 	timerBar := seatEl.Call("querySelector", ".timer-bar")
 	timerBar.Get("classList").Call("remove", "hidden", "timer-warn", "timer-urgent")
-	timerBar.Get("style").Set("width", "100%")
-	c.betTimer = js.Global().Call("setInterval", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
-		c.mutex.Lock()
-		now := time.Now()
-		c.betTimeElapsed += now.Sub(c.betTimeLastUpdate)
-		c.betTimeLastUpdate = now
-		rem := c.betTimeRemaining
-		el := c.betTimeElapsed
-		timer := c.betTimer
-		c.mutex.Unlock()
 
+	applyPct := func(rem, el time.Duration) float64 {
 		var pct float64
 		if rem > 0 {
 			pct = 100 * float64(rem-el) / float64(rem)
 		}
 		if pct < 0 {
 			pct = 0
+		}
+		if pct > 100 {
+			pct = 100
 		}
 		timerBar.Get("style").Set("width", fmt.Sprintf("%.1f%%", pct))
 		cl := timerBar.Get("classList")
@@ -643,7 +800,21 @@ func (c *Client) startBetTimer(seat int) {
 		} else {
 			cl.Call("remove", "timer-warn", "timer-urgent")
 		}
-		if pct <= 0 {
+		return pct
+	}
+	applyPct(c.betTimeRemaining, c.betTimeElapsed)
+
+	c.betTimer = js.Global().Call("setInterval", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+		c.mutex.Lock()
+		now := time.Now()
+		c.betTimeElapsed += now.Sub(c.betTimeLastUpdate)
+		c.betTimeLastUpdate = now
+		rem := c.betTimeRemaining
+		el := c.betTimeElapsed
+		timer := c.betTimer
+		c.mutex.Unlock()
+
+		if applyPct(rem, el) <= 0 {
 			js.Global().Call("clearInterval", timer)
 		}
 		return nil
@@ -1088,8 +1259,7 @@ func (c *Client) refreshTableInfo() {
 	if bb <= 0 {
 		bb = 20
 	}
-	infoEl.Set("textContent", fmt.Sprintf("Table: %s · Blinds $%d/$%d · Leader: ★ %s",
-		c.table.Name, bb/2, bb, c.table.AdminName))
+	infoEl.Set("textContent", fmt.Sprintf("%s · $%d/$%d", c.table.Name, bb/2, bb))
 	c.refreshMyStackBadge()
 	pausedBadge := c.document.Call("getElementById", "table_paused_badge")
 	if !pausedBadge.IsNull() && !pausedBadge.IsUndefined() {
@@ -1106,19 +1276,12 @@ func (c *Client) refreshMyStackBadge() {
 	if stackEl.IsNull() || stackEl.IsUndefined() {
 		return
 	}
-	if c.player == nil || c.table.Name == "" {
+	// When seated, the player's stack is already displayed directly beneath their seat.
+	if c.player == nil || c.table.Name == "" || c.sitting {
 		stackEl.Get("classList").Call("add", "hidden")
 		return
 	}
-	funds := c.myFunds
-	if c.sitting && c.player.SeatIndex >= 0 && c.player.SeatIndex < model.MaxTableSize {
-		funds = c.currentFunds[c.player.SeatIndex]
-	}
-	status := "Standing"
-	if c.sitting {
-		status = "Seated"
-	}
-	stackEl.Set("textContent", fmt.Sprintf("Your Stack: $%d (%s)", funds, status))
+	stackEl.Set("textContent", fmt.Sprintf("Stack: $%d", c.myFunds))
 	stackEl.Get("classList").Call("remove", "hidden")
 }
 
@@ -1962,9 +2125,31 @@ func (c *Client) renderFullTable(table tableserver.SerializableTable) {
 		}
 	}
 
+	if len(table.RevealedHands) > 0 {
+		c.renderRevealedHands(table.RevealedHands)
+	}
+
 	c.syncRebuyToggleUI()
 	c.refreshLeaderUI()
 	c.refreshRebuyButton()
+
+	if table.Playing && table.CurrentBetter != "" {
+		c.setActiveTurn(table.CurrentSeat)
+		if !table.NoTimer && !table.Paused && table.TimeRemaining > 0 {
+			c.mutex.Lock()
+			c.betTimeRemaining = table.TimeRemaining
+			c.betTimeElapsed = table.TimeElapsed
+			c.betTimeLastUpdate = time.Now()
+			c.mutex.Unlock()
+			c.startBetTimer(table.CurrentSeat)
+		}
+		if c.player != nil && table.CurrentBetter == c.player.Name {
+			c.configureBetControls()
+			c.document.Call("getElementById", "player_controls").Get("classList").Call("remove", "hidden")
+		}
+	}
+
+	c.scaleTableToViewport()
 }
 
 func (c *Client) send(action interface{}) {
@@ -2282,7 +2467,7 @@ func (c *Client) copyInviteLink(this js.Value, args []js.Value) interface{} {
 	c.logAction("Invite link copied: " + inviteURL)
 	var reset js.Func
 	reset = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
-		c.copyInviteButton.Set("textContent", "Copy Invite Link")
+		c.copyInviteButton.Set("textContent", "Invite")
 		reset.Release()
 		return nil
 	})
