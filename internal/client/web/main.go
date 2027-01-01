@@ -89,8 +89,10 @@ type Client struct {
 	showCardsButton    js.Value
 	muteSoundButton    js.Value
 	audioCtx           js.Value
+	noiseBuf           js.Value
 	soundMuted         bool
 	urgentTickPlayed   bool
+	handGen            int
 	betSlider          js.Value
 	betInput           js.Value
 	betTimer           js.Value
@@ -254,6 +256,10 @@ func (c *Client) initLobby() {
 	}
 	c.document.Call("getElementById", "host_transfer_button").Set("onclick", js.FuncOf(c.submitTransferAdmin))
 	c.document.Call("getElementById", "host_kick_button").Set("onclick", js.FuncOf(c.submitKickPlayer))
+	copyCSVBtn := c.document.Call("getElementById", "host_copy_csv_button")
+	if !copyCSVBtn.IsNull() && !copyCSVBtn.IsUndefined() {
+		copyCSVBtn.Set("onclick", js.FuncOf(c.copyChipCountsCSV))
+	}
 
 	// Lobby manual refresh & Activity Log drawer toggles
 	refreshBtn := c.document.Call("getElementById", "refresh_tables_button")
@@ -1056,6 +1062,7 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 			c.defaultFunds = pu.Table.TableConfig.ModelConfig.DefaultFunds
 			c.renderFullTable(pu.Table)
 		case tableserver.NewHandUpdateT:
+			c.handGen++
 			c.table.Playing = true
 			c.boardCount = 0
 			c.setShowCardsVisible(false)
@@ -1317,6 +1324,7 @@ func (c *Client) spawnWinFloatBadge(seatIndex, winnings int) {
 }
 
 func (c *Client) animateHandWinners(winners []model.Winner, currentFunds []int) {
+	gen := c.handGen
 	winnerMap := make(map[string]int)
 	winnerSeatTotals := make(map[int]int)
 	playerMap := make(map[string]model.Player)
@@ -1337,19 +1345,22 @@ func (c *Client) animateHandWinners(winners []model.Winner, currentFunds []int) 
 		c.playWinChime()
 	}
 
+	maxAnimMs := 460
 	if primaryWinnerSeat >= 0 {
 		targetSeatEl := c.document.Call("getElementById", fmt.Sprintf("seat_%d", primaryWinnerSeat))
 		for i := 0; i < model.MaxTableSize; i++ {
 			betEl := c.document.Call("getElementById", fmt.Sprintf("player_bet_%d", i))
 			if !betEl.IsNull() && !betEl.IsUndefined() && betEl.Get("childElementCount").Int() > 0 {
-				c.flyChips(betEl, targetSeatEl, nil)
-				betEl.Set("textContent", "")
+				if ms := c.flyChipsDetailed(betEl, targetSeatEl, true, true, nil); ms > maxAnimMs {
+					maxAnimMs = ms
+				}
 			}
 		}
 		c.currentBets = [model.MaxTableSize]int{}
 	}
 
 	potDiv := c.document.Call("getElementById", "pot")
+	anyPotSwept := false
 	for _, w := range winners {
 		if w.Winnings <= 0 {
 			continue
@@ -1360,10 +1371,15 @@ func (c *Client) animateHandWinners(winners []model.Winner, currentFunds []int) 
 			potEl = potDiv
 		}
 		if !potEl.IsNull() && !potEl.IsUndefined() && potEl.Get("childElementCount").Int() > 0 {
-			c.flyChips(potEl, targetSeatEl, nil)
+			anyPotSwept = true
+			if ms := c.flyChipsDetailed(potEl, targetSeatEl, true, true, nil); ms > maxAnimMs {
+				maxAnimMs = ms
+			}
 		}
 	}
-	potDiv.Set("textContent", "")
+	if !anyPotSwept {
+		potDiv.Set("textContent", "")
+	}
 	c.potTotal = 0
 
 	for name, winnings := range winnerMap {
@@ -1375,14 +1391,23 @@ func (c *Client) animateHandWinners(winners []model.Winner, currentFunds []int) 
 		}
 	}
 
-	js.Global().Call("setTimeout", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+	if maxAnimMs > 2100 {
+		maxAnimMs = 2100
+	}
+	var finishFn js.Func
+	finishFn = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+		if c.handGen == gen {
+			potDiv.Set("textContent", "")
+		}
 		c.renderFunds(currentFunds)
 		for seatIdx, totalWin := range winnerSeatTotals {
 			c.spawnWinFloatBadge(seatIdx, totalWin)
 		}
 		c.refreshRebuyButton()
+		finishFn.Release()
 		return nil
-	}), 480)
+	})
+	js.Global().Call("setTimeout", finishFn, maxAnimMs)
 }
 
 func (c *Client) refreshTableInfo() {
@@ -1665,13 +1690,18 @@ func (c *Client) tableTotalChips() int {
 func (c *Client) buildChipStackCol(colors []string) js.Value {
 	colEl := c.document.Call("createElement", "div")
 	colEl.Set("className", "chip-stack-col")
+	colHeight := 28
+	if len(colors) > 1 {
+		colHeight = 28 + (len(colors)-1)*3
+	}
+	colEl.Get("style").Set("height", fmt.Sprintf("%dpx", colHeight))
 	for row, color := range colors {
 		chip := c.document.Call("createElement", "img")
 		chip.Set("src", fmt.Sprintf("assets/poker chips/%s.png", color))
 		chip.Set("className", "chip-sprite")
 		chip.Get("style").Set("bottom", fmt.Sprintf("%dpx", row*3))
 		chip.Get("style").Set("left", "0px")
-		chip.Get("style").Set("zIndex", strconv.Itoa(10+row))
+		chip.Get("style").Set("zIndex", strconv.Itoa(1+row))
 		colEl.Call("appendChild", chip)
 	}
 	return colEl
@@ -1681,20 +1711,25 @@ func (c *Client) buildChipCanvas(amount int) js.Value {
 	canvas := c.document.Call("createElement", "div")
 	canvas.Set("className", "chip-stack-canvas")
 
-	stacks := model.PlanChipStacks(amount, c.tableTotalChips())
-	for col, colors := range stacks {
-		colEl := c.buildChipStackCol(colors)
-		colEl.Get("style").Set("left", fmt.Sprintf("%dpx", col*16))
-		colEl.Get("style").Set("zIndex", strconv.Itoa(10+col*10))
+	cluster := model.PlanChipCluster(amount, c.tableTotalChips())
+	for _, st := range cluster.Stacks {
+		colEl := c.buildChipStackCol(st.Colors)
+		colEl.Get("style").Set("left", fmt.Sprintf("%dpx", st.X))
+		colEl.Get("style").Set("bottom", fmt.Sprintf("%dpx", st.Y))
+		colEl.Get("style").Set("zIndex", strconv.Itoa(st.Z))
 		canvas.Call("appendChild", colEl)
 	}
 
-	cols := len(stacks)
-	if cols < 1 {
-		cols = 1
+	w := cluster.Width
+	h := cluster.Height
+	if w < 28 {
+		w = 28
 	}
-	canvasWidth := 28 + (cols-1)*16
-	canvas.Get("style").Set("width", fmt.Sprintf("%dpx", canvasWidth))
+	if h < 28 {
+		h = 28
+	}
+	canvas.Get("style").Set("width", fmt.Sprintf("%dpx", w))
+	canvas.Get("style").Set("height", fmt.Sprintf("%dpx", h))
 	return canvas
 }
 
@@ -1756,7 +1791,7 @@ func (c *Client) launchFlyingNode(node js.Value, fromLeft, fromTop, fw, fh float
 		raf1 = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
 			raf2 = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
 				style.Set("transform", fmt.Sprintf("translate3d(%.1fpx, %.1fpx, 0px)", dx, dy))
-				style.Set("opacity", "0.9")
+				style.Set("opacity", "0.92")
 				raf2.Release()
 				return nil
 			})
@@ -1785,28 +1820,36 @@ func (c *Client) launchFlyingNode(node js.Value, fromLeft, fromTop, fw, fh float
 		fallback.Release()
 		return nil
 	})
-	js.Global().Call("setTimeout", fallback, delayMs+durationMs+90)
+	js.Global().Call("setTimeout", fallback, delayMs+durationMs+110)
 }
 
 func (c *Client) flyChips(fromEl js.Value, toEl js.Value, onDone func()) {
+	c.flyChipsDetailed(fromEl, toEl, false, false, onDone)
+}
+
+// flyChipsDetailed slides each physical chip stack independently from fromEl to toEl.
+// When allowTwoTrips is true and the cluster has 5+ stacks, it scoops half the stacks
+// in Wave 1, pauses visibly while the remaining half stays on the felt, and then slides
+// Wave 2 over in a second dramatic trip. Returns total expected animation duration in ms.
+func (c *Client) flyChipsDetailed(fromEl js.Value, toEl js.Value, allowTwoTrips, hideSourcePerWave bool, onDone func()) int {
 	if fromEl.IsNull() || fromEl.IsUndefined() || toEl.IsNull() || toEl.IsUndefined() {
 		if onDone != nil {
 			onDone()
 		}
-		return
+		return 0
 	}
 
-	// Slide each physical chip stack independently with a short stagger so larger
-	// multi-stack pots/bets cascade smoothly across the felt (without any $amount text).
 	cols := fromEl.Call("querySelectorAll", ".chip-stack-col")
 	colCount := cols.Length()
 	if colCount > 0 {
-		durationMs := 290 + (colCount-1)*55
-		if durationMs > 420 {
-			durationMs = 420
+		type colSnap struct {
+			el   js.Value
+			left float64
+			top  float64
+			w    float64
+			h    float64
 		}
-		c.playChipSlide(colCount)
-		launched := 0
+		snaps := make([]colSnap, 0, colCount)
 		for i := 0; i < colCount; i++ {
 			col := cols.Index(i)
 			rect := col.Call("getBoundingClientRect")
@@ -1815,19 +1858,104 @@ func (c *Client) flyChips(fromEl js.Value, toEl js.Value, onDone func()) {
 			if fw <= 0 || fh <= 0 {
 				continue
 			}
-			clone := col.Call("cloneNode", true)
+			snaps = append(snaps, colSnap{
+				el:   col,
+				left: rect.Get("left").Float(),
+				top:  rect.Get("top").Float(),
+				w:    fw,
+				h:    fh,
+			})
+		}
+		if len(snaps) == 0 {
+			if onDone != nil {
+				onDone()
+			}
+			return 0
+		}
+
+		// Two-trip dramatic scoop for large piles (5-7 stacks): front half first, pause, then back half.
+		if allowTwoTrips && len(snaps) >= 5 {
+			split := len(snaps) / 2
+			wave1 := snaps[split:] // frontmost stacks lift off first
+			wave2 := snaps[:split] // back stacks stay visibly on felt during the pause
+
+			const wave1Dur = 560
+			const wave2Dur = 620
+			const stagger = 80
+			const pauseBetweenWaves = 260
+
+			c.playChipSlide(len(wave1))
+			for idx, s := range wave1 {
+				clone := s.el.Call("cloneNode", true)
+				clone.Get("style").Set("position", "fixed")
+				if hideSourcePerWave {
+					s.el.Get("style").Set("opacity", "0")
+				}
+				c.launchFlyingNode(clone, s.left, s.top, s.w, s.h, toEl, idx*stagger, wave1Dur, nil)
+			}
+
+			wave2StartMs := (len(wave1)-1)*stagger + wave1Dur + pauseBetweenWaves
+			gen := c.handGen
+			var wave2Trigger js.Func
+			wave2Trigger = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+				wave2Trigger.Release()
+				if c.handGen != gen {
+					return nil
+				}
+				c.playChipSlide(len(wave2))
+				if hideSourcePerWave {
+					pills := fromEl.Call("querySelectorAll", ".chip-amount-pill")
+					for p := 0; p < pills.Length(); p++ {
+						pills.Index(p).Get("style").Set("opacity", "0")
+					}
+				}
+				for idx, s := range wave2 {
+					clone := s.el.Call("cloneNode", true)
+					clone.Get("style").Set("position", "fixed")
+					if hideSourcePerWave {
+						s.el.Get("style").Set("opacity", "0")
+					}
+					var cb func()
+					if idx == len(wave2)-1 {
+						cb = onDone
+					}
+					c.launchFlyingNode(clone, s.left, s.top, s.w, s.h, toEl, idx*stagger, wave2Dur, cb)
+				}
+				return nil
+			})
+			js.Global().Call("setTimeout", wave2Trigger, wave2StartMs)
+			return wave2StartMs + (len(wave2)-1)*stagger + wave2Dur
+		}
+
+		// Single-wave slide (duration scales gently with stack count).
+		durationMs := 320 + (len(snaps)-1)*60
+		if durationMs > 560 {
+			durationMs = 560
+		}
+		stagger := 70
+		if len(snaps) >= 5 {
+			stagger = 55
+		}
+		c.playChipSlide(len(snaps))
+		if hideSourcePerWave {
+			pills := fromEl.Call("querySelectorAll", ".chip-amount-pill")
+			for p := 0; p < pills.Length(); p++ {
+				pills.Index(p).Get("style").Set("opacity", "0")
+			}
+		}
+		for idx, s := range snaps {
+			clone := s.el.Call("cloneNode", true)
 			clone.Get("style").Set("position", "fixed")
+			if hideSourcePerWave {
+				s.el.Get("style").Set("opacity", "0")
+			}
 			var cb func()
-			if i == colCount-1 {
+			if idx == len(snaps)-1 {
 				cb = onDone
 			}
-			c.launchFlyingNode(clone, rect.Get("left").Float(), rect.Get("top").Float(), fw, fh, toEl, launched*75, durationMs, cb)
-			launched++
+			c.launchFlyingNode(clone, s.left, s.top, s.w, s.h, toEl, idx*stagger, durationMs, cb)
 		}
-		if launched == 0 && onDone != nil {
-			onDone()
-		}
-		return
+		return (len(snaps)-1)*stagger + durationMs
 	}
 
 	source := fromEl.Call("querySelector", ".chip-stack-canvas")
@@ -1841,7 +1969,7 @@ func (c *Client) flyChips(fromEl js.Value, toEl js.Value, onDone func()) {
 		if onDone != nil {
 			onDone()
 		}
-		return
+		return 0
 	}
 
 	clone := source.Call("cloneNode", true)
@@ -1850,7 +1978,8 @@ func (c *Client) flyChips(fromEl js.Value, toEl js.Value, onDone func()) {
 		pills.Index(i).Call("remove")
 	}
 	c.playChipSlide(1)
-	c.launchFlyingNode(clone, fromRect.Get("left").Float(), fromRect.Get("top").Float(), fw, fh, toEl, 0, 300, onDone)
+	c.launchFlyingNode(clone, fromRect.Get("left").Float(), fromRect.Get("top").Float(), fw, fh, toEl, 0, 320, onDone)
+	return 320
 }
 
 func (c *Client) flyAmountFromTo(amount int, fromEl js.Value, toEl js.Value) {
@@ -1861,23 +1990,60 @@ func (c *Client) flyAmountFromTo(amount int, fromEl js.Value, toEl js.Value) {
 	if fromRect.Get("width").Float() <= 0 || fromRect.Get("height").Float() <= 0 {
 		return
 	}
-	stacks := model.PlanChipStacks(amount, c.tableTotalChips())
-	if len(stacks) == 0 {
+	cluster := model.PlanChipCluster(amount, c.tableTotalChips())
+	n := len(cluster.Stacks)
+	if n == 0 {
 		return
 	}
-	n := len(stacks)
-	durationMs := 280 + (n-1)*50
+
+	originLeft := fromRect.Get("left").Float() + (fromRect.Get("width").Float()-float64(cluster.Width))/2
+	originBottom := fromRect.Get("top").Float() + (fromRect.Get("height").Float()+float64(cluster.Height))/2
+
+	launchStack := func(st model.ChipStack, delayMs, durMs int) {
+		colEl := c.buildChipStackCol(st.Colors)
+		colH := float64(28 + (len(st.Colors)-1)*3)
+		fromLeft := originLeft + float64(st.X)
+		fromTop := originBottom - float64(st.Y) - colH
+		c.launchFlyingNode(colEl, fromLeft, fromTop, 28, colH, toEl, delayMs, durMs, nil)
+	}
+
+	// Huge all-in bet shove (5-7 stacks): push half out, brief dramatic pause, push the rest!
+	if n >= 5 {
+		split := n / 2
+		wave1 := cluster.Stacks[split:]
+		wave2 := cluster.Stacks[:split]
+		const w1Dur = 460
+		const w2Dur = 500
+		const stagger = 70
+		const pauseMs = 240
+
+		c.playChipSlide(len(wave1))
+		for i, st := range wave1 {
+			launchStack(st, i*stagger, w1Dur)
+		}
+
+		wave2Start := (len(wave1)-1)*stagger + w1Dur + pauseMs
+		gen := c.handGen
+		var w2Fn js.Func
+		w2Fn = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+			w2Fn.Release()
+			if c.handGen != gen {
+				return nil
+			}
+			c.playChipSlide(len(wave2))
+			for i, st := range wave2 {
+				launchStack(st, i*stagger, w2Dur)
+			}
+			return nil
+		})
+		js.Global().Call("setTimeout", w2Fn, wave2Start)
+		return
+	}
+
+	durationMs := 300 + (n-1)*55
 	c.playChipSlide(n)
-	fw := 28.0
-	fh := 48.0
-	centerX := fromRect.Get("left").Float() + fromRect.Get("width").Float()/2
-	centerY := fromRect.Get("top").Float() + fromRect.Get("height").Float()/2
-	for i, colors := range stacks {
-		colEl := c.buildChipStackCol(colors)
-		offsetX := (float64(i) - float64(n-1)/2.0) * 14.0
-		fromLeft := centerX - fw/2 + offsetX
-		fromTop := centerY - fh/2
-		c.launchFlyingNode(colEl, fromLeft, fromTop, fw, fh, toEl, i*75, durationMs, nil)
+	for i, st := range cluster.Stacks {
+		launchStack(st, i*70, durationMs)
 	}
 }
 
@@ -1913,7 +2079,9 @@ func (c *Client) handleTableUpdate(action tableserver.TableAction) {
 	case tableserver.Join:
 		if action.PlayerName != "" {
 			if _, ok := c.table.Table.Standers[action.PlayerName]; !ok {
-				c.table.Table.Standers[action.PlayerName] = model.NewPlayerWithFunds(action.PlayerName, c.defaultFunds)
+				np := model.NewPlayerWithFunds(action.PlayerName, c.defaultFunds)
+				np.BuyIn = c.defaultFunds
+				c.table.Table.Standers[action.PlayerName] = np
 			}
 			c.logAction(fmt.Sprintf("%s joined the table.", action.PlayerName))
 		}
@@ -1930,7 +2098,13 @@ func (c *Client) handleTableUpdate(action tableserver.TableAction) {
 			seat.Call("querySelector", ".player_funds").Set("textContent", fmt.Sprintf("$%d", action.Amount))
 		}
 		seat.Call("querySelector", ".sit_down_button").Get("classList").Call("add", "hidden")
-		c.table.Table.Players[action.Seat] = model.NewPlayerWithFunds(action.PlayerName, action.Amount)
+		buyIn := action.Amount
+		if st, ok := c.table.Table.Standers[action.PlayerName]; ok && st != nil && st.BuyIn > 0 {
+			buyIn = st.BuyIn
+		}
+		sp := model.NewPlayerWithFunds(action.PlayerName, action.Amount)
+		sp.BuyIn = buyIn
+		c.table.Table.Players[action.Seat] = sp
 		c.currentFunds[action.Seat] = action.Amount
 		delete(c.table.Table.Standers, action.PlayerName)
 		if c.player != nil && action.PlayerName == c.player.Name {
@@ -1940,11 +2114,17 @@ func (c *Client) handleTableUpdate(action tableserver.TableAction) {
 		c.refreshRebuyButton()
 	case tableserver.Stand:
 		prevFunds := c.defaultFunds
+		prevBuyIn := c.defaultFunds
 		if action.Seat >= 0 && action.Seat < model.MaxTableSize && c.table.Table.Players[action.Seat] != nil {
 			prevFunds = c.table.Table.Players[action.Seat].Funds
+			if c.table.Table.Players[action.Seat].BuyIn > 0 {
+				prevBuyIn = c.table.Table.Players[action.Seat].BuyIn
+			}
 		}
 		if action.PlayerName != "" {
-			c.table.Table.Standers[action.PlayerName] = model.NewPlayerWithFunds(action.PlayerName, prevFunds)
+			st := model.NewPlayerWithFunds(action.PlayerName, prevFunds)
+			st.BuyIn = prevBuyIn
+			c.table.Table.Standers[action.PlayerName] = st
 		}
 		c.setSeatStandingPending(action.Seat, false)
 		if c.player != nil && action.PlayerName == c.player.Name {
@@ -2053,11 +2233,27 @@ func (c *Client) handleTableUpdate(action tableserver.TableAction) {
 			c.myFunds = action.Amount
 		}
 		if st, ok := c.table.Table.Standers[action.PlayerName]; ok && st != nil {
+			delta := action.Amount - st.Funds
 			st.Funds = action.Amount
+			if st.BuyIn <= 0 {
+				st.BuyIn = c.defaultFunds
+			}
+			st.BuyIn += delta
+			if st.BuyIn < 0 {
+				st.BuyIn = 0
+			}
 		}
 		for i, p := range c.table.Table.Players {
 			if p != nil && p.Name == action.PlayerName {
+				delta := action.Amount - p.Funds
 				c.table.Table.Players[i].Funds = action.Amount
+				if c.table.Table.Players[i].BuyIn <= 0 {
+					c.table.Table.Players[i].BuyIn = c.defaultFunds
+				}
+				c.table.Table.Players[i].BuyIn += delta
+				if c.table.Table.Players[i].BuyIn < 0 {
+					c.table.Table.Players[i].BuyIn = 0
+				}
 				c.currentFunds[i] = action.Amount
 				seat := c.document.Call("getElementById", fmt.Sprintf("seat_%d", i))
 				chipsDiv := seat.Call("querySelector", ".player_funds")
@@ -2097,6 +2293,7 @@ func (c *Client) handleStateUpdate(stateUpdate tableserver.StateUpdate) {
 		c.syncBlindTimer(stateUpdate.BlindLevel, stateUpdate.NextBlindIncreaseIn)
 	}
 	if stateUpdate.PlayStopped {
+		c.handGen++
 		c.table.Playing = false
 		c.table.Paused = false
 		c.boardCount = 0
@@ -2254,6 +2451,7 @@ func (c *Client) removePlayer(s int, showButton bool) {
 }
 
 func (c *Client) renderFullTable(table tableserver.SerializableTable) {
+	c.handGen++
 	c.sitting = false
 	c.pendingStand = false
 	c.boardCount = 0
@@ -2710,6 +2908,106 @@ func (c *Client) submitKickPlayer(this js.Value, args []js.Value) interface{} {
 		TableAction: tableserver.TableAction{TableActionType: tableserver.Kick, TableName: c.table.Name, PlayerName: target},
 	})
 	c.hideHostControls()
+	return nil
+}
+
+func (c *Client) copyTextToClipboard(text string) {
+	defer func() { _ = recover() }()
+	nav := js.Global().Get("navigator")
+	clip := nav.Get("clipboard")
+	if !clip.IsUndefined() && !clip.IsNull() {
+		clip.Call("writeText", text)
+		return
+	}
+	ta := c.document.Call("createElement", "textarea")
+	ta.Set("value", text)
+	ta.Get("style").Set("position", "fixed")
+	ta.Get("style").Set("opacity", "0")
+	c.document.Get("body").Call("appendChild", ta)
+	ta.Call("select")
+	c.document.Call("execCommand", "copy")
+	ta.Call("remove")
+}
+
+func (c *Client) copyChipCountsCSV(this js.Value, args []js.Value) interface{} {
+	seen := make(map[string]bool)
+	var rows []model.ChipCountCSVRow
+	for i, p := range c.table.Table.Players {
+		if p != nil && p.Name != "" && !seen[p.Name] {
+			seen[p.Name] = true
+			chips := c.currentFunds[i]
+			if chips == 0 && p.Funds > 0 {
+				chips = p.Funds
+			}
+			buyIn := p.BuyIn
+			if buyIn <= 0 {
+				buyIn = c.defaultFunds
+			}
+			rows = append(rows, model.ChipCountCSVRow{
+				Player: p.Name,
+				Status: "seated",
+				Chips:  chips,
+				BuyIn:  buyIn,
+			})
+		}
+	}
+	for name, st := range c.table.Table.Standers {
+		if name != "" && !seen[name] {
+			seen[name] = true
+			chips := c.defaultFunds
+			buyIn := c.defaultFunds
+			if st != nil {
+				chips = st.Funds
+				if st.BuyIn > 0 {
+					buyIn = st.BuyIn
+				}
+			}
+			rows = append(rows, model.ChipCountCSVRow{
+				Player: name,
+				Status: "standing",
+				Chips:  chips,
+				BuyIn:  buyIn,
+			})
+		}
+	}
+	if c.player != nil && c.player.Name != "" && !seen[c.player.Name] {
+		status := "standing"
+		if c.sitting {
+			status = "seated"
+		}
+		rows = append(rows, model.ChipCountCSVRow{
+			Player: c.player.Name,
+			Status: status,
+			Chips:  c.myFunds,
+			BuyIn:  c.defaultFunds,
+		})
+	}
+
+	csvText := model.FormatChipCountsCSV(rows)
+	c.copyTextToClipboard(csvText)
+	c.logAction("Copied chip counts CSV to clipboard.")
+
+	btn := c.document.Call("getElementById", "host_copy_csv_button")
+	statusEl := c.document.Call("getElementById", "host_csv_status")
+	if !btn.IsNull() && !btn.IsUndefined() {
+		btn.Set("textContent", "Copied CSV!")
+	}
+	if !statusEl.IsNull() && !statusEl.IsUndefined() {
+		statusEl.Set("textContent", fmt.Sprintf("Copied %d player(s) to clipboard.", len(rows)))
+		statusEl.Get("classList").Call("remove", "hidden")
+	}
+	var reset js.Func
+	reset = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+		if !btn.IsNull() && !btn.IsUndefined() {
+			btn.Set("textContent", "Copy Chip Counts (CSV)")
+		}
+		if !statusEl.IsNull() && !statusEl.IsUndefined() {
+			statusEl.Get("classList").Call("add", "hidden")
+		}
+		reset.Release()
+		return nil
+	})
+	js.Global().Call("setTimeout", reset, 2500)
 	return nil
 }
 

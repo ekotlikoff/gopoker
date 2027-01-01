@@ -61,6 +61,7 @@ type (
 		SeatIndex     int
 		Hole          []poker.Card
 		Funds         int
+		BuyIn         int `json:",omitempty"`
 		BetAmount     int
 		HandRank      int32
 		table         *Table
@@ -286,6 +287,7 @@ func (t *Table) Join(p *Player) error {
 	if p.Funds < t.TableConfig.DefaultFunds {
 		p.Funds = t.TableConfig.DefaultFunds
 	}
+	p.BuyIn = p.Funds
 	return nil
 }
 
@@ -295,12 +297,22 @@ func (t *Table) SetPlayerFunds(name string, amount int) error {
 	defer t.mutex.Unlock()
 	for _, p := range t.Players {
 		if p != nil && p.Name == name {
+			delta := amount - p.Funds
 			p.Funds = amount
+			p.BuyIn += delta
+			if p.BuyIn < 0 {
+				p.BuyIn = 0
+			}
 			return nil
 		}
 	}
 	if p, ok := t.Standers[name]; ok {
+		delta := amount - p.Funds
 		p.Funds = amount
+		p.BuyIn += delta
+		if p.BuyIn < 0 {
+			p.BuyIn = 0
+		}
 		return nil
 	}
 	return fmt.Errorf("player %s not found", name)
@@ -350,7 +362,9 @@ func (t *Table) RebuyPlayer(name string, playing bool) (int, error) {
 	if target.Funds >= t.TableConfig.DefaultFunds {
 		return target.Funds, errors.New("stack is already at or above starting chips")
 	}
+	added := t.TableConfig.DefaultFunds - target.Funds
 	target.Funds = t.TableConfig.DefaultFunds
+	target.BuyIn += added
 	return target.Funds, nil
 }
 
