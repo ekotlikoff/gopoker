@@ -425,3 +425,146 @@ func sendRoundActionWithTimeout(t *testing.T, p *Player, ra model.RoundAction) {
 		return
 	}
 }
+
+func TestAutoStandAfterConsecutiveTimeouts(t *testing.T) {
+	c := NewTestClient(t)
+	p1, p2 := c.createTableWithTwoPlayers("afk")
+	c.StartTable(p1, false)
+
+	// Hand 1: p2 calls, p1 times out (1st timeout -> NOT stood up yet).
+	c.AssertUpdate(p1, NewHandUpdateT)
+	c.AssertUpdate(p2, NewHandUpdateT)
+	c.AssertUpdate(p2, BetUpdateT)
+	c.AssertUpdate(p1, BetUpdateT)
+	c.SendAction(p2, model.RoundAction{ActionType: model.Call})
+	c.AssertUpdate(p1, RoundUpdateT)
+	c.AssertUpdate(p2, RoundUpdateT)
+	c.AssertUpdate(p1, BetUpdateT)
+	c.AssertUpdate(p2, BetUpdateT)
+
+	c.mockClock.sleep(time.Hour)
+	c.AssertUpdate(p2, RoundUpdateT)
+	c.AssertUpdate(p1, RoundUpdateT)
+	c.AssertRoundActionResponse(p1, false)
+	c.AssertUpdate(p1, PotUpdateT)
+	c.AssertUpdate(p2, PotUpdateT)
+	c.AssertUpdate(p1, HandOverUpdateT)
+	c.AssertUpdate(p2, HandOverUpdateT)
+
+	// Hand 2 begins (p1 acts first as SB/dealer in heads-up after rotation).
+	c.AssertUpdate(p1, NewHandUpdateT)
+	c.AssertUpdate(p2, NewHandUpdateT)
+	c.AssertUpdate(p1, BetUpdateT)
+	c.AssertUpdate(p2, BetUpdateT)
+
+	// p1 times out a 2nd consecutive time -> AutoStood StateUpdate + stood up after hand -> PlayStopped!
+	c.mockClock.sleep(time.Hour)
+	c.AssertUpdate(p1, RoundUpdateT)
+	c.AssertUpdate(p2, RoundUpdateT)
+	c.AssertRoundActionResponse(p1, false)
+
+	autoUpd := c.AssertUpdate(p1, StateUpdateT)
+	if autoUpd.StateUpdate.AutoStood != p1.GetName() {
+		t.Fatalf("expected AutoStood=%q, got %+v", p1.GetName(), autoUpd.StateUpdate)
+	}
+	c.AssertUpdate(p2, StateUpdateT)
+
+	c.AssertUpdate(p1, PotUpdateT)
+	c.AssertUpdate(p2, PotUpdateT)
+	c.AssertUpdate(p1, HandOverUpdateT)
+	c.AssertUpdate(p2, HandOverUpdateT)
+
+	// After hand, p1 is stood up (TableUpdateT Stand, StateUpdateT NowStanding) and play stops (<2 players).
+	standUpd := c.AssertUpdate(p1, TableUpdateT)
+	if standUpd.TableAction.TableActionType != Stand || standUpd.TableAction.PlayerName != p1.GetName() {
+		t.Fatalf("expected Stand for p1, got %+v", standUpd.TableAction)
+	}
+	c.AssertUpdate(p2, TableUpdateT)
+	c.AssertUpdate(p1, StateUpdateT)
+	c.AssertUpdate(p2, StateUpdateT)
+	stopUpd := c.AssertUpdate(p1, StateUpdateT)
+	if !stopUpd.StateUpdate.PlayStopped {
+		t.Fatalf("expected PlayStopped after AFK player stood up, got %+v", stopUpd.StateUpdate)
+	}
+	c.AssertUpdate(p2, StateUpdateT)
+}
+
+func TestBlindEscalationSchedule(t *testing.T) {
+	c := NewTestClient(t)
+	p1, p2 := c.createTableWithTwoPlayers("tourney")
+	// Enable 10-minute blind escalation via UpdateBlindSchedule action before starting.
+	c.ts.SendTableAction(TableAction{
+		TableActionType: UpdateBlindSchedule,
+		TableName:       "tourney",
+		Amount:          10,
+		player:          p1,
+	})
+	resp := p1.GetTableResponse()
+	if resp.Err != "" {
+		t.Fatalf("unexpected UpdateBlindSchedule error: %s", resp.Err)
+	}
+	c.AssertUpdate(p1, TableUpdateT)
+	c.AssertUpdate(p2, TableUpdateT)
+
+	c.StartTable(p1, false)
+	nh1 := c.AssertUpdate(p1, NewHandUpdateT)
+	c.AssertUpdate(p2, NewHandUpdateT)
+	if nh1.BigBlind != 20 || nh1.BlindLevel != 1 || nh1.NextBlindIncreaseIn <= 0 {
+		t.Fatalf("expected initial BB=20, Level=1, NextBlindIncreaseIn>0; got BB=%d Level=%d Next=%v",
+			nh1.BigBlind, nh1.BlindLevel, nh1.NextBlindIncreaseIn)
+	}
+
+	c.AssertUpdate(p2, BetUpdateT)
+	c.AssertUpdate(p1, BetUpdateT)
+	// Advance mock clock past 10 minutes during Hand 1 (via Pause + sleep? No, pause freezes blind clock!
+	// Verify pause freezes blind clock first, then advance while unpaused).
+	c.Pause(p1)
+	c.AssertUpdate(p1, TableUpdateT)
+	c.AssertUpdate(p2, TableUpdateT)
+	c.mockClock.sleep(15 * time.Minute)
+	c.Unpause(p1)
+	c.AssertUpdate(p1, TableUpdateT)
+	c.AssertUpdate(p2, TableUpdateT)
+	c.AssertUpdate(p1, BetUpdateT)
+	c.AssertUpdate(p2, BetUpdateT)
+
+	// Fold p2 immediately -> Hand 2 should STILL be BB=20 because the 15 minutes were spent paused!
+	c.SendAction(p2, model.RoundAction{ActionType: model.Fold})
+	c.AssertUpdate(p1, RoundUpdateT)
+	c.AssertUpdate(p2, RoundUpdateT)
+	c.AssertUpdate(p1, PotUpdateT)
+	c.AssertUpdate(p2, PotUpdateT)
+	c.AssertUpdate(p1, HandOverUpdateT)
+	c.AssertUpdate(p2, HandOverUpdateT)
+
+	nh2 := c.AssertUpdate(p1, NewHandUpdateT)
+	c.AssertUpdate(p2, NewHandUpdateT)
+	if nh2.BigBlind != 20 {
+		t.Fatalf("expected blinds NOT to escalate while paused; got BB=%d", nh2.BigBlind)
+	}
+
+	// Now advance clock 10m30s while UNPAUSED (wait -> p1 folds via timeout after 10m30s sleep on mockClock).
+	c.AssertUpdate(p1, BetUpdateT)
+	c.AssertUpdate(p2, BetUpdateT)
+	c.mockClock.sleep(10*time.Minute + 30*time.Second)
+	c.AssertUpdate(p1, RoundUpdateT)
+	c.AssertUpdate(p2, RoundUpdateT)
+	c.AssertRoundActionResponse(p1, false)
+	c.AssertUpdate(p1, PotUpdateT)
+	c.AssertUpdate(p2, PotUpdateT)
+	c.AssertUpdate(p1, HandOverUpdateT)
+	c.AssertUpdate(p2, HandOverUpdateT)
+
+	// Before Hand 3 starts, blinds must escalate to Level 2 ($40 BB)!
+	esc1 := c.AssertUpdate(p1, StateUpdateT)
+	c.AssertUpdate(p2, StateUpdateT)
+	if esc1.StateUpdate.NewBigBlind != 40 || esc1.StateUpdate.BlindLevel != 2 {
+		t.Fatalf("expected escalation to BB=40 Level=2, got %+v", esc1.StateUpdate)
+	}
+	nh3 := c.AssertUpdate(p1, NewHandUpdateT)
+	c.AssertUpdate(p2, NewHandUpdateT)
+	if nh3.BigBlind != 40 || nh3.BlindLevel != 2 {
+		t.Fatalf("expected Hand 3 BB=40 Level=2, got BB=%d Level=%d", nh3.BigBlind, nh3.BlindLevel)
+	}
+}
+
