@@ -293,3 +293,25 @@ func csvEscapeField(s string) string {
 	}
 	return s
 }
+
+// OrderPayouts filters winners with positive Winnings and sorts them largest payout first
+// (tie-breaking by PotIndex then SeatIndex) so end-of-hand payouts animate sequentially
+// starting with the biggest pot winner.
+func OrderPayouts(winners []Winner) []Winner {
+	out := make([]Winner, 0, len(winners))
+	for _, w := range winners {
+		if w.Winnings > 0 {
+			out = append(out, w)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Winnings != out[j].Winnings {
+			return out[i].Winnings > out[j].Winnings
+		}
+		if out[i].PotIndex != out[j].PotIndex {
+			return out[i].PotIndex < out[j].PotIndex
+		}
+		return out[i].Player.SeatIndex < out[j].Player.SeatIndex
+	})
+	return out
+}

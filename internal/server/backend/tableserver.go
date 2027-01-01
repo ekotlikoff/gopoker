@@ -59,8 +59,9 @@ const (
 	defaultTimeBetweenHands = time.Second * 5
 	foldTimeBetweenHands    = time.Millisecond * 3500
 	maxTimeBetweenHands     = time.Second * 15
-	defaultTimeBetweenDeals = time.Millisecond * 850
+	defaultTimeBetweenDeals = time.Millisecond * 1050
 	allInTimeBetweenDeals   = time.Second * 2
+	preShowdownDelay        = time.Millisecond * 700
 	maxConcurrentTables     = 10
 	maxConsecutiveTimeouts  = 2
 )
@@ -1412,7 +1413,11 @@ func (t *Table) getTimeBetweenHands(finalBetterCount int, winners []model.Winner
 	}
 	var totalPot int
 	var totalAllInners int
+	var payoutCount int
 	for _, w := range winners {
+		if w.Winnings > 0 {
+			payoutCount++
+		}
 		totalPot += w.Winnings
 		if w.Player.Funds == 0 {
 			totalAllInners++
@@ -1428,7 +1433,16 @@ func (t *Table) getTimeBetweenHands(finalBetterCount int, winners []model.Winner
 	}
 	// Increase wait time by 50% for every all in
 	multiplier *= max(1.0, math.Pow(1.5, float64(totalAllInners)))
-	return min(maxTimeBetweenHands, time.Duration(float64(t.tableConfig.TimeBetweenHands)*multiplier))
+	dur := time.Duration(float64(t.tableConfig.TimeBetweenHands) * multiplier)
+	// Reserve enough time for sequential pot-by-pot payouts (including 2-trip slides on big pots)
+	// plus a comfortable read/show-cards pause afterward.
+	if payoutCount > 0 {
+		minForPayouts := time.Duration(payoutCount)*2100*time.Millisecond + 1800*time.Millisecond
+		if dur < minForPayouts {
+			dur = minForPayouts
+		}
+	}
+	return min(maxTimeBetweenHands, dur)
 }
 
 func (t *Table) getTimeBetweenDeals(allIn bool) time.Duration {
@@ -1438,6 +1452,15 @@ func (t *Table) getTimeBetweenDeals(allIn bool) time.Duration {
 		return max(t.tableConfig.TimeBetweenDeals, allInTimeBetweenDeals)
 	}
 	return t.tableConfig.TimeBetweenDeals
+}
+
+func (t *Table) getPreShowdownDelay() time.Duration {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	if t.tableConfig.TimeBetweenDeals <= 0 {
+		return 0
+	}
+	return min(preShowdownDelay, t.tableConfig.TimeBetweenDeals)
 }
 
 func (t *Table) getAdminName() string {
@@ -1545,6 +1568,11 @@ func (ts *TableServer) serveTable(t *Table) error {
 			t.listenForPlayerActions()
 			if len(t.table.Board()) == 5 {
 				t.table.SetHandDone(true)
+			}
+		}
+		if len(t.table.Board()) == 5 && !t.table.Hand.RoundEndedWithFold {
+			if d := t.getPreShowdownDelay(); d > 0 {
+				t.clock.sleep(d)
 			}
 		}
 		t.captureActiveHolesForShowWindow()

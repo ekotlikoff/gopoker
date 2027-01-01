@@ -105,3 +105,21 @@ func TestFormatChipCountsCSV(t *testing.T) {
 		t.Fatalf("unexpected row 3: %q", lines[3])
 	}
 }
+
+func TestOrderPayoutsLargestFirst(t *testing.T) {
+	ordered := OrderPayouts([]Winner{
+		{Player: Player{Name: "SideWinner", SeatIndex: 2}, Winnings: 300, PotIndex: 1},
+		{Player: Player{Name: "Zero", SeatIndex: 3}, Winnings: 0, PotIndex: 2},
+		{Player: Player{Name: "MainWinner", SeatIndex: 0}, Winnings: 1200, PotIndex: 0},
+		{Player: Player{Name: "TieSecond", SeatIndex: 1}, Winnings: 300, PotIndex: 0},
+	})
+	if len(ordered) != 3 {
+		t.Fatalf("expected 3 positive payouts, got %d", len(ordered))
+	}
+	if ordered[0].Player.Name != "MainWinner" || ordered[0].Winnings != 1200 {
+		t.Fatalf("expected biggest pot winner first, got %+v", ordered[0])
+	}
+	if ordered[1].Player.Name != "TieSecond" || ordered[2].Player.Name != "SideWinner" {
+		t.Fatalf("unexpected tie-break order: %+v, %+v", ordered[1], ordered[2])
+	}
+}
