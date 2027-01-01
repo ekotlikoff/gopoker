@@ -106,7 +106,7 @@ func (t *Table) NewHand() error {
 }
 
 // ActivePlayerHands returns a copy of hole cards for all players still in the current hand,
-// keyed by seat index. Used when all remaining betting is done (all-in runout).
+// keyed by seat index.
 func (t *Table) ActivePlayerHands() map[int][]poker.Card {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
@@ -117,6 +117,26 @@ func (t *Table) ActivePlayerHands() map[int][]poker.Card {
 	t.Hand.Players.Do(func(v any) {
 		p := v.(*Player)
 		if len(p.Hole) > 0 {
+			cards := make([]poker.Card, len(p.Hole))
+			copy(cards, p.Hole)
+			out[p.SeatIndex] = cards
+		}
+	})
+	return out
+}
+
+// AllInPlayerHands returns hole cards keyed by seat index only for active players
+// who are all-in (Funds <= 0), leaving non-all-in callers hidden unless they choose to show or win at showdown.
+func (t *Table) AllInPlayerHands() map[int][]poker.Card {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	if t.Hand == nil || t.Hand.Players == nil {
+		return nil
+	}
+	out := make(map[int][]poker.Card)
+	t.Hand.Players.Do(func(v any) {
+		p := v.(*Player)
+		if p.AllIn() && len(p.Hole) > 0 {
 			cards := make([]poker.Card, len(p.Hole))
 			copy(cards, p.Hole)
 			out[p.SeatIndex] = cards
