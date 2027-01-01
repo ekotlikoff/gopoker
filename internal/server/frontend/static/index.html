@@ -10,7 +10,8 @@
             font-family: sans-serif;
             background-color: #f0f0f0;
             color: #333;
-            overflow: hidden;
+            margin: 0;
+            overflow-y: auto;
         }
 
         .hidden {
@@ -33,7 +34,7 @@
         /* Lobby View */
         #lobby_page {
             max-width: 600px;
-            margin: 40px auto;
+            margin: 30px auto;
             padding: 20px;
             background: #fff;
             border-radius: 8px;
@@ -42,6 +43,13 @@
 
         #lobby_page h1 {
             text-align: center;
+        }
+
+        #lobby_error {
+            color: #c62828;
+            font-size: 13px;
+            margin-top: 8px;
+            min-height: 18px;
         }
 
         .lobby-section {
@@ -53,6 +61,7 @@
         #tables_list ul {
             list-style: none;
             padding: 0;
+            margin: 0;
         }
 
         #tables_list li {
@@ -64,31 +73,36 @@
 
         /* Table View */
         #table_page {
+            position: relative;
             display: flex;
             flex-direction: column;
             align-items: center;
             justify-content: center;
-            height: 100vh;
+            min-height: 100vh;
+            padding-bottom: 120px;
+            box-sizing: border-box;
         }
 
         #table_controls {
             position: absolute;
-            top: 20px;
-            right: 20px;
+            top: 12px;
+            right: 16px;
+            z-index: 20;
         }
 
         #action_log {
-            position: absolute;
-            bottom: 20px;
-            right: 20px;
-            width: 250px;
-            height: 200px;
+            position: fixed;
+            bottom: 12px;
+            right: 12px;
+            width: 240px;
+            height: 160px;
             border: 1px solid #ccc;
-            background: #fff;
+            background: rgba(255, 255, 255, 0.95);
             border-radius: 4px;
-            overflow-y: scroll;
-            padding: 10px;
+            overflow-y: auto;
+            padding: 8px;
             font-size: 12px;
+            z-index: 15;
         }
 
         /* Poker Table Layout */
@@ -150,6 +164,7 @@
         .seat {
             position: absolute;
             text-align: center;
+            z-index: 5;
         }
 
         .seat .player_name {
@@ -318,29 +333,30 @@
         }
 
         #player_hand {
-            position: absolute;
-            bottom: 20px;
-            left: 50%;
-            transform: translateX(-50%);
+            position: fixed;
+            bottom: 12px;
+            left: 20px;
             display: flex;
             gap: 10px;
+            z-index: 20;
         }
 
         /* Player Controls */
         #player_controls {
-            position: absolute;
-            bottom: 100px;
+            position: fixed;
+            bottom: 12px;
             left: 50%;
             transform: translateX(-50%);
-            background: rgba(255, 255, 255, 0.9);
-            padding: 15px;
+            background: rgba(255, 255, 255, 0.96);
+            padding: 10px 14px;
             border-radius: 8px;
-            box-shadow: 0 0 10px rgba(0, 0, 0, 0.2);
+            box-shadow: 0 2px 12px rgba(0, 0, 0, 0.25);
             text-align: center;
+            z-index: 25;
         }
 
         #player_controls>* {
-            margin: 5px 0;
+            margin: 4px 0;
         }
 
         #bet_slider {
@@ -357,6 +373,17 @@
             width: 120px;
             height: 120px;
             animation: spin 2s linear infinite;
+        }
+
+        #load_error {
+            max-width: 480px;
+            margin: 40px auto;
+            padding: 16px;
+            border-radius: 8px;
+            background: #ffebee;
+            color: #b71c1c;
+            border: 1px solid #ef9a9a;
+            text-align: center;
         }
 
         @keyframes spin {
@@ -426,37 +453,34 @@
             document.getElementById("loading_page").classList.add("hidden");
             document.getElementById("lobby_page").classList.remove("hidden");
             go.run(result.instance);
+        }).catch((err) => {
+            document.getElementById("loading_page").classList.add("hidden");
+            const el = document.getElementById("load_error");
+            el.textContent = "Failed to load GoPoker client: " + (err && err.message ? err.message : String(err));
+            el.classList.remove("hidden");
         });
     </script>
 
     <div id="loading_page" class="pageloader"></div>
+    <div id="load_error" class="hidden"></div>
 
     <!-- Lobby View -->
     <div id="lobby_page" class="hidden">
         <h1>GoPoker Lobby</h1>
         <div class="lobby-section">
-            <input type="text" id="username_input" placeholder="Enter your username" />
+            <input type="text" id="username_input" placeholder="Enter your username" maxlength="32" />
             <button id="login_button">Login</button>
+            <div id="lobby_error"></div>
         </div>
         <div class="lobby-section">
             <h2>Create New Table</h2>
-            <input type="text" id="new_table_name_input" placeholder="Enter table name" />
+            <input type="text" id="new_table_name_input" placeholder="Enter table name" maxlength="32" />
             <button id="create_table_button">Create Table</button>
         </div>
         <div class="lobby-section">
             <h2>Available Tables</h2>
             <div id="tables_list">
-                <!-- Example of a table, this list would be populated dynamically -->
-                <ul>
-                    <li>
-                        <span>Table Alpha</span>
-                        <button class="join_table_button" data-table-id="alpha">Join</button>
-                    </li>
-                    <li>
-                        <span>Table Bravo</span>
-                        <button class="join_table_button" data-table-id="bravo">Join</button>
-                    </li>
-                </ul>
+                <ul></ul>
             </div>
         </div>
     </div>

@@ -114,6 +114,15 @@ func (m *TTLMap) Get(k string) (v *tableserver.Player, err error) {
 
 }
 
+// Touch refreshes the last-access timestamp for key k if present.
+func (m *TTLMap) Touch(k string) {
+	m.l.Lock()
+	defer m.l.Unlock()
+	if it, ok := m.m[k]; ok {
+		it.lastAccess = time.Now().Unix()
+	}
+}
+
 // Refresh updates the key k to newk
 func (m *TTLMap) Refresh(k, newk string) error {
 	m.l.Lock()

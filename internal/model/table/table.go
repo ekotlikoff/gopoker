@@ -162,24 +162,44 @@ func (t *Table) SerializableTable(name string) SerializableTable {
 	for i, p := range t.Players {
 		if p != nil {
 			pCopy := *p
-			playersCopy[i] = &pCopy
 			if pCopy.Name != name {
 				// Obfuscate the player's hand, if it isn't the current player's.
 				pCopy.Hole = nil
+			} else if len(p.Hole) > 0 {
+				pCopy.Hole = append([]poker.Card(nil), p.Hole...)
 			}
+			playersCopy[i] = &pCopy
 		}
 	}
 	standersCopy := make(map[string]*Player)
 	for n, p := range t.Standers {
 		pCopy := *p
+		pCopy.Hole = nil
 		standersCopy[n] = &pCopy
+	}
+	var handCopy *Hand
+	if t.Hand != nil {
+		h := Hand{
+			TableConfig:        t.Hand.TableConfig,
+			Board:              append([]poker.Card(nil), t.Hand.Board...),
+			RoundEndedWithFold: t.Hand.RoundEndedWithFold,
+			Pot:                t.Hand.Pot.Clone(),
+			BettingDone:        t.Hand.BettingDone,
+			HandDone:           t.Hand.HandDone,
+		}
+		if t.Hand.Round != nil {
+			r := *t.Hand.Round
+			r.BetTurn = nil
+			h.Round = &r
+		}
+		handCopy = &h
 	}
 	return SerializableTable{
 		TableConfig: t.TableConfig,
 		Players:     playersCopy,
 		DealerIndex: t.DealerIndex,
 		Standers:    standersCopy,
-		Hand:        t.Hand,
+		Hand:        handCopy,
 	}
 }
 
@@ -208,9 +228,18 @@ func (t *Table) incrementDealerIndex() error {
 func (t *Table) Join(p *Player) error {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
+	if p.table != nil {
+		return fmt.Errorf("player %s is already at a table", p.Name)
+	}
 	if _, ok := t.Standers[p.Name]; ok {
 		return fmt.Errorf("duplicate name: %s", p.Name)
-	} else if len(t.Players)+len(t.Standers) >= MaxTableSize+MaxStandersSize {
+	}
+	for _, seated := range t.Players {
+		if seated != nil && seated.Name == p.Name {
+			return fmt.Errorf("duplicate name: %s", p.Name)
+		}
+	}
+	if len(t.Players)+len(t.Standers) >= MaxTableSize+MaxStandersSize {
 		return fmt.Errorf("too many players %d", len(t.Players)+len(t.Standers))
 	}
 	t.Standers[p.Name] = p
@@ -220,6 +249,23 @@ func (t *Table) Join(p *Player) error {
 		p.Funds = t.TableConfig.DefaultFunds
 	}
 	return nil
+}
+
+// SetPlayerFunds updates a player's chip count safely under the table mutex.
+func (t *Table) SetPlayerFunds(name string, amount int) error {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	for _, p := range t.Players {
+		if p != nil && p.Name == name {
+			p.Funds = amount
+			return nil
+		}
+	}
+	if p, ok := t.Standers[name]; ok {
+		p.Funds = amount
+		return nil
+	}
+	return fmt.Errorf("player %s not found", name)
 }
 
 // SitDown seat a player at the table
@@ -291,10 +337,13 @@ func (t *Table) HandleStanders() []string {
 // StandNow stands the player immediately
 func (p *Player) StandNow() error {
 	if p.GetTable() == nil {
-		return fmt.Errorf("cannot leave, %s is not at a table", p.Name)
+		return fmt.Errorf("cannot stand, %s is not at a table", p.Name)
 	}
 	p.table.mutex.Lock()
 	defer p.table.mutex.Unlock()
+	if p.Standing || p.SeatIndex < 0 || p.SeatIndex >= MaxTableSize || p.table.Players[p.SeatIndex] != p {
+		return fmt.Errorf("player %s is not sitting at this table", p.Name)
+	}
 	p.Standing = true
 	p.WantToStandUp = false
 	p.table.Players[p.SeatIndex] = nil

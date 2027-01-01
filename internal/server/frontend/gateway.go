@@ -353,6 +353,10 @@ func (gw *Gateway) login(w http.ResponseWriter, r *http.Request) {
 			Expires:  time.Now().Add(sessionTTLSeconds * time.Second),
 		})
 	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if err := json.NewEncoder(w).Encode(map[string]string{"username": player.GetName()}); err != nil {
+		log.Println(err)
+	}
 }
 
 func (gw *Gateway) createTable(w http.ResponseWriter, r *http.Request) {
@@ -369,6 +373,11 @@ func (gw *Gateway) createTable(w http.ResponseWriter, r *http.Request) {
 
 	if player == nil {
 		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	if player.GetTable() != nil {
+		http.Error(w, "Leave your current table before creating a new one", http.StatusBadRequest)
 		return
 	}
 
@@ -428,7 +437,6 @@ func getSession(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	if err := json.NewEncoder(w).Encode(currentMatchResponse); err != nil {
 		log.Println(err)
-		w.WriteHeader(http.StatusInternalServerError)
 	}
 }
 
@@ -487,6 +495,10 @@ func (gw *Gateway) Websocket(w http.ResponseWriter, r *http.Request) {
 		log.Println("No player found for session")
 		return
 	}
+	sessionToken := ""
+	if cookie, err := r.Cookie(sessionCookieName); err == nil {
+		sessionToken = cookie.Value
+	}
 
 	table := strings.TrimSpace(r.URL.Query().Get("table"))
 	if table == "" {
@@ -519,13 +531,14 @@ func (gw *Gateway) Websocket(w http.ResponseWriter, r *http.Request) {
 	player.ClientConnectToPlayer()
 	defer player.ClientDisconnectFromPlayer()
 
-	go readLoop(c, player, gw.TableServer, waitc)
-	writeLoop(c, player)
+	go readLoop(c, player, gw.TableServer, sessionToken, waitc)
+	writeLoop(c, player, sessionToken, waitc)
+	_ = c.Close()
 	<-waitc
 	log.Println("Websocketserver disconnecting from client: " + player.GetName())
 }
 
-func writeLoop(c *websocket.Conn, player *tableserver.Player) {
+func writeLoop(c *websocket.Conn, player *tableserver.Player, sessionToken string, waitc <-chan struct{}) {
 	update, err := player.NewFullUpdate()
 	if err != nil {
 		log.Println(err)
@@ -542,6 +555,8 @@ func writeLoop(c *websocket.Conn, player *tableserver.Player) {
 	for {
 		var update ServerToPlayer
 		select {
+		case <-waitc:
+			return
 		case u := <-player.TableUpdateChan:
 			update.Type = PlayerUpdateT
 			update.PlayerUpdate = u
@@ -552,6 +567,9 @@ func writeLoop(c *websocket.Conn, player *tableserver.Player) {
 			update.Type = TableActionResponseT
 			update.TableActionResponse = u
 		case <-ticker.C:
+			if sessionToken != "" {
+				sessionCache.Touch(sessionToken)
+			}
 			_ = c.SetWriteDeadline(time.Now().Add(wsWriteWait))
 			if err := c.WriteMessage(websocket.PingMessage, nil); err != nil {
 				log.Println("Write PingMessage error:", err)
@@ -568,11 +586,31 @@ func writeLoop(c *websocket.Conn, player *tableserver.Player) {
 	}
 }
 
-func readLoop(c *websocket.Conn, player *tableserver.Player, ts *tableserver.TableServer, waitc chan struct{}) {
+func isAllowedWSTableAction(t tableserver.TableActionType) bool {
+	switch t {
+	case tableserver.Sit,
+		tableserver.Stand,
+		tableserver.Leave,
+		tableserver.Start,
+		tableserver.Pause,
+		tableserver.Unpause,
+		tableserver.Refresh,
+		tableserver.SetChipCount:
+		return true
+	default:
+		return false
+	}
+}
+
+func readLoop(c *websocket.Conn, player *tableserver.Player, ts *tableserver.TableServer, sessionToken string, waitc chan struct{}) {
+	defer close(waitc)
 	defer c.Close()
 	c.SetReadLimit(wsMaxMessageBytes)
 	_ = c.SetReadDeadline(time.Now().Add(pongWait))
 	c.SetPongHandler(func(string) error {
+		if sessionToken != "" {
+			sessionCache.Touch(sessionToken)
+		}
 		return c.SetReadDeadline(time.Now().Add(pongWait))
 	})
 	for {
@@ -581,13 +619,21 @@ func readLoop(c *websocket.Conn, player *tableserver.Player, ts *tableserver.Tab
 			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
 				log.Printf("Websocketserver read error: %v", err)
 			}
-			close(waitc)
 			return
+		}
+		if sessionToken != "" {
+			sessionCache.Touch(sessionToken)
 		}
 		switch req.Type {
 		case RoundActionT:
 			player.SendRoundAction(req.RoundAction)
 		case TableActionT:
+			if !isAllowedWSTableAction(req.TableAction.TableActionType) {
+				continue
+			}
+			if curTable := player.GetTable(); curTable != nil {
+				req.TableAction.TableName = curTable.Name()
+			}
 			ts.SendTableAction(*req.TableAction.SetPlayer(player))
 		}
 	}

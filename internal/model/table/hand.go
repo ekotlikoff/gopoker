@@ -263,10 +263,13 @@ func (hand *Hand) takeBlinds() {
 	bb.Funds -= bbAmt
 	bb.BetAmount = bbAmt
 
-	if (sb.AllIn() || bb.AllIn()) &&
-		hand.Players.Len() == 2 {
-		hand.Round.RoundDone = true
-		hand.BettingDone = true
+	if hand.Players.Len() == 2 {
+		if (sb.AllIn() && bb.AllIn()) ||
+			(sb.AllIn() && bb.BetAmount >= sb.BetAmount) ||
+			(bb.AllIn() && sb.BetAmount >= bb.BetAmount) {
+			hand.Round.RoundDone = true
+			hand.BettingDone = true
+		}
 	}
 }
 
@@ -291,12 +294,14 @@ func (hand *Hand) startBets() {
 func (hand *Hand) playerBet(player *Player, bet int) error {
 	allIn := bet == player.Funds+player.BetAmount
 	raise := bet > hand.Round.CurrentBet
-	if bet-player.BetAmount > player.Funds {
+	if bet < player.BetAmount {
+		return errors.New("insufficient bet")
+	} else if bet-player.BetAmount > player.Funds {
 		return errors.New("insufficient funds")
 	} else if bet < hand.Round.CurrentBet && !allIn {
 		return errors.New("insufficient bet")
 	} else if raise {
-		if bet-hand.Round.CurrentBet < hand.TableConfig.MinBet {
+		if !allIn && bet-hand.Round.CurrentBet < hand.TableConfig.MinBet {
 			return errors.New("cannot raise less than the big blind")
 		}
 		hand.Round.CurrentBet = bet
@@ -323,9 +328,13 @@ func (hand *Hand) PlayerAction(
 	var err error
 	switch action.ActionType {
 	case Check:
-		err = hand.playerBet(player, action.Bet)
+		if player.BetAmount < hand.Round.CurrentBet {
+			return errors.New("cannot check; must call or fold")
+		}
+		err = hand.playerBet(player, player.BetAmount)
 	case Call:
-		err = hand.playerBet(player, hand.Round.CurrentBet)
+		callBet := min(hand.Round.CurrentBet, player.Funds+player.BetAmount)
+		err = hand.playerBet(player, callBet)
 	case AllIn:
 		action.Bet = player.Funds + player.BetAmount
 		if player.Funds != action.Bet-player.BetAmount {
@@ -337,6 +346,8 @@ func (hand *Hand) PlayerAction(
 		err = hand.playerBet(player, action.Bet)
 	case Fold:
 		hand.playerFold()
+	default:
+		return fmt.Errorf("playeraction: invalid action type %d", action.ActionType)
 	}
 	if err != nil {
 		return err
@@ -359,9 +370,23 @@ func (hand *Hand) checkForBettingCompletion() {
 		// If there is only one player remaining on the main pot, betting is over right now
 		hand.BettingDone = true
 		hand.Round.RoundDone = true
-	} else if hand.BetterCount() <= 1 {
-		// If there is only 1 player left betting dealing must continue
+	} else if hand.BetterCount() == 0 {
 		hand.BettingDone = true
+		hand.Round.RoundDone = true
+	} else if hand.BetterCount() == 1 {
+		// If only 1 non-all-in player remains, betting is done once they have matched CurrentBet.
+		hand.BettingDone = true
+		better := hand.Round.BetTurn
+		for i := 0; i < better.Len(); i++ {
+			p := RingToPlayer(better)
+			if !p.AllIn() {
+				if p.BetAmount >= hand.Round.CurrentBet {
+					hand.Round.RoundDone = true
+				}
+				break
+			}
+			better = better.Next()
+		}
 	}
 }
 

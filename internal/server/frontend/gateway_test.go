@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	model "github.com/ekotlikoff/gopoker/internal/model/table"
 	tableserver "github.com/ekotlikoff/gopoker/internal/server/backend"
 	"github.com/gorilla/websocket"
 )
@@ -235,4 +236,92 @@ func TestGatewaySecurityAndSessionSerialization(t *testing.T) {
 	_ = aliceWS.Close()
 	_ = bobWS.Close()
 	srv.Close()
+}
+
+func TestAdversarialRegressionProtections(t *testing.T) {
+	// 1. Invalid ActionType must return an error (no free calls)
+	tbl := model.NewTableWithConfig(model.DefaultConfig())
+	p1 := model.NewPlayerWithFunds("P1", 1000)
+	p2 := model.NewPlayerWithFunds("P2", 1000)
+	if err := tbl.Join(p1); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.Join(p2); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.SitDown(p1, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.SitDown(p2, 1); err != nil {
+		t.Fatal(err)
+	}
+	// Standing player cannot kick Seat 0 via StandNow
+	p3 := model.NewPlayerWithFunds("Stander", 1000)
+	if err := tbl.Join(p3); err != nil {
+		t.Fatal(err)
+	}
+	if err := p3.StandNow(); err == nil {
+		t.Fatal("standing player must not be able to StandNow and evict Seat 0")
+	}
+	if tbl.Players[0] != p1 {
+		t.Fatal("Seat 0 player was evicted by standing player")
+	}
+	// Seated player cannot re-Join to refill chips
+	if err := tbl.Join(p1); err == nil {
+		t.Fatal("seated player must not be able to Join again")
+	}
+	if err := tbl.NewHand(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.StartHand(); err != nil {
+		t.Fatal(err)
+	}
+	cur := tbl.CurrentBetter()
+	if err := tbl.HandlePlayerAction(cur, model.RoundAction{ActionType: model.ActionType(99)}, false); err == nil {
+		t.Fatal("expected invalid ActionType(99) to be rejected")
+	}
+
+	// 2. Empty table is garbage collected when last player leaves
+	gw, srv := newTestGateway(t)
+	cookie := loginTestUser(t, srv, "LeaverUser")
+	createReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/poker/tables",
+		strings.NewReader(`{"name":"TempTable"}`))
+	createReq.AddCookie(cookie)
+	resp, err := http.DefaultClient.Do(createReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(gw.TableServer.GetTables()) != 1 {
+		t.Fatalf("expected 1 table, got %d", len(gw.TableServer.GetTables()))
+	}
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/poker/ws?table=TempTable"
+	hdr := http.Header{}
+	hdr.Add("Cookie", cookie.Name+"="+cookie.Value)
+	hdr.Set("Origin", srv.URL)
+	ws, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+	if err != nil {
+		t.Fatalf("WS dial failed: %v", err)
+	}
+	var initMsg ServerToPlayer
+	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := ws.ReadJSON(&initMsg); err != nil {
+		t.Fatal(err)
+	}
+	_ = ws.WriteJSON(PlayerRequest{
+		Type:        TableActionT,
+		TableAction: tableserver.TableAction{TableActionType: tableserver.Leave},
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(gw.TableServer.GetTables()) == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = ws.Close()
+	srv.Close()
+	if len(gw.TableServer.GetTables()) != 0 {
+		t.Fatalf("expected empty table to be garbage-collected on Leave, got %d", len(gw.TableServer.GetTables()))
+	}
 }

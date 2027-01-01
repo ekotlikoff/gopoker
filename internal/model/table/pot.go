@@ -20,6 +20,28 @@ type (
 	}
 )
 
+// Clone returns a deep copy of the Pot so callers can serialize it without racing mutations.
+func (p Pot) Clone() Pot {
+	cloneSubPot := func(sp SubPot) SubPot {
+		cp := SubPot{Pot: sp.Pot}
+		if sp.Players != nil {
+			cp.Players = make(map[string]struct{}, len(sp.Players))
+			for k := range sp.Players {
+				cp.Players[k] = struct{}{}
+			}
+		}
+		return cp
+	}
+	out := Pot{MainPot: cloneSubPot(p.MainPot)}
+	if len(p.SidePots) > 0 {
+		out.SidePots = make([]SubPot, len(p.SidePots))
+		for i, sp := range p.SidePots {
+			out.SidePots[i] = cloneSubPot(sp)
+		}
+	}
+	return out
+}
+
 func (hand *Hand) createPots() {
 	if hand.Round.CurrentBet == 0 {
 		return
