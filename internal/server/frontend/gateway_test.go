@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chehsunliu/poker"
 	model "github.com/ekotlikoff/gopoker/internal/model/table"
 	tableserver "github.com/ekotlikoff/gopoker/internal/server/backend"
 	"github.com/gorilla/websocket"
@@ -451,7 +452,7 @@ func TestCustomConfigPasswordAndHostControls(t *testing.T) {
 	charlieWS := dial(charlieCookie)
 
 	waitFor := func(ws *websocket.Conn, desc string, pred func(ServerToPlayer) bool) ServerToPlayer {
-		deadline := time.Now().Add(3 * time.Second)
+		deadline := time.Now().Add(6 * time.Second)
 		for {
 			_ = ws.SetReadDeadline(deadline)
 			var msg ServerToPlayer
@@ -939,3 +940,299 @@ func TestMidTurnTakeoverRestoresTurnAndAllowsAction(t *testing.T) {
 	_ = tab2.Close()
 	srv.Close()
 }
+
+func TestOptionalShowCardsAllInAndFoldWin(t *testing.T) {
+	_, srv := newTestGateway(t)
+
+	aliceCookie := loginTestUser(t, srv, "ShowAlice")
+	bobCookie := loginTestUser(t, srv, "ShowBob")
+
+	createReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/poker/tables",
+		strings.NewReader(`{"name":"ShowRoom","big_blind":20,"starting_chips":2000,"time_to_bet_seconds":0}`))
+	createReq.AddCookie(aliceCookie)
+	createResp, err := http.DefaultClient.Do(createReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", createResp.StatusCode)
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/poker/ws?table=ShowRoom"
+	dial := func(cookie *http.Cookie) *websocket.Conn {
+		hdr := http.Header{}
+		hdr.Add("Cookie", cookie.Name+"="+cookie.Value)
+		hdr.Set("Origin", srv.URL)
+		c, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+		if err != nil {
+			t.Fatalf("WS dial failed: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		var initMsg ServerToPlayer
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if err := c.ReadJSON(&initMsg); err != nil {
+			t.Fatalf("initial FullUpdate read failed: %v", err)
+		}
+		return c
+	}
+
+	waitFor := func(ws *websocket.Conn, desc string, pred func(ServerToPlayer) bool) ServerToPlayer {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			_ = ws.SetReadDeadline(deadline)
+			var msg ServerToPlayer
+			if err := ws.ReadJSON(&msg); err != nil {
+				t.Fatalf("timed out waiting for %s: %v", desc, err)
+			}
+			if pred(msg) {
+				return msg
+			}
+		}
+	}
+
+	aliceWS := dial(aliceCookie)
+	bobWS := dial(bobCookie)
+
+	_ = aliceWS.WriteJSON(PlayerRequest{Type: TableActionT, TableAction: tableserver.TableAction{TableActionType: tableserver.Sit, Seat: 0}})
+	_ = bobWS.WriteJSON(PlayerRequest{Type: TableActionT, TableAction: tableserver.TableAction{TableActionType: tableserver.Sit, Seat: 1}})
+	time.Sleep(80 * time.Millisecond)
+
+	// Give Alice a shorter stack ($500 vs Bob's $2000) so Bob is NOT all-in when calling Alice's shove.
+	_ = aliceWS.WriteJSON(PlayerRequest{
+		Type: TableActionT,
+		TableAction: tableserver.TableAction{
+			TableActionType: tableserver.SetChipCount,
+			PlayerName:      "ShowAlice",
+			Amount:          500,
+		},
+	})
+	waitFor(bobWS, "Alice SetChipCount=500", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil &&
+			m.PlayerUpdate.Type == tableserver.TableUpdateT &&
+			m.PlayerUpdate.TableAction.TableActionType == tableserver.SetChipCount &&
+			m.PlayerUpdate.TableAction.Amount == 500
+	})
+
+	_ = aliceWS.WriteJSON(PlayerRequest{Type: TableActionT, TableAction: tableserver.TableAction{TableActionType: tableserver.Start}})
+
+	aliceNH := waitFor(aliceWS, "Alice NewHand 1", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil && m.PlayerUpdate.Type == tableserver.NewHandUpdateT
+	})
+	bobNH := waitFor(bobWS, "Bob NewHand 1", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil && m.PlayerUpdate.Type == tableserver.NewHandUpdateT
+	})
+	aliceHole1 := aliceNH.PlayerUpdate.Hole
+	bobHole1 := bobNH.PlayerUpdate.Hole
+	if len(aliceHole1) != 2 || len(bobHole1) != 2 {
+		t.Fatalf("expected 2 hole cards each, got %d and %d", len(aliceHole1), len(bobHole1))
+	}
+
+	// Mid-betting ShowCards must be rejected.
+	_ = bobWS.WriteJSON(PlayerRequest{Type: TableActionT, TableAction: tableserver.TableAction{TableActionType: tableserver.ShowCards}})
+	midBetErr := waitFor(bobWS, "mid-betting ShowCards error", func(m ServerToPlayer) bool {
+		return m.Type == TableActionResponseT && m.TableActionResponse.TableAction.TableActionType == tableserver.ShowCards
+	})
+	if midBetErr.TableActionResponse.Err == "" {
+		t.Fatal("expected error when calling ShowCards during active betting")
+	}
+
+	// Drive hand 1 into Alice all-in ($500) called by Bob ($500, leaving Bob with $1500).
+	bet1 := waitFor(aliceWS, "first BetUpdateT", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil && m.PlayerUpdate.Type == tableserver.BetUpdateT
+	})
+	if bet1.PlayerUpdate.CurrentBetter == "ShowBob" {
+		// Bob limps, Alice shoves All-In, Bob calls.
+		_ = bobWS.WriteJSON(PlayerRequest{Type: RoundActionT, RoundAction: model.RoundAction{ActionType: model.Call}})
+		waitFor(aliceWS, "Alice BetUpdateT", func(m ServerToPlayer) bool {
+			return m.Type == PlayerUpdateT && m.PlayerUpdate != nil &&
+				m.PlayerUpdate.Type == tableserver.BetUpdateT && m.PlayerUpdate.CurrentBetter == "ShowAlice"
+		})
+	}
+	_ = aliceWS.WriteJSON(PlayerRequest{Type: RoundActionT, RoundAction: model.RoundAction{ActionType: model.AllIn}})
+	waitFor(bobWS, "Bob BetUpdateT facing AllIn", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil &&
+			m.PlayerUpdate.Type == tableserver.BetUpdateT && m.PlayerUpdate.CurrentBetter == "ShowBob"
+	})
+	_ = bobWS.WriteJSON(PlayerRequest{Type: RoundActionT, RoundAction: model.RoundAction{ActionType: model.Call}})
+
+	// RoundUpdateT closing betting must set BettingDone=true and reveal ONLY Alice (seat 0), NOT Bob (seat 1).
+	closingRound := waitFor(aliceWS, "all-in closing RoundUpdateT", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil &&
+			m.PlayerUpdate.Type == tableserver.RoundUpdateT && m.PlayerUpdate.BettingDone
+	})
+	if len(closingRound.PlayerUpdate.RevealedHands) != 1 {
+		t.Fatalf("expected only 1 auto-revealed hand (all-in Alice), got %+v", closingRound.PlayerUpdate.RevealedHands)
+	}
+	if _, ok := closingRound.PlayerUpdate.RevealedHands[0]; !ok {
+		t.Fatalf("expected Alice (seat 0) to be auto-revealed, got %+v", closingRound.PlayerUpdate.RevealedHands)
+	}
+	if _, bobExposed := closingRound.PlayerUpdate.RevealedHands[1]; bobExposed {
+		t.Fatalf("expected non-all-in caller Bob (seat 1) to stay hidden, got %+v", closingRound.PlayerUpdate.RevealedHands)
+	}
+
+	// Alice (already auto-revealed) cannot spam ShowCards.
+	_ = aliceWS.WriteJSON(PlayerRequest{Type: TableActionT, TableAction: tableserver.TableAction{TableActionType: tableserver.ShowCards}})
+	dupAliceErr := waitFor(aliceWS, "all-in Alice duplicate ShowCards error", func(m ServerToPlayer) bool {
+		return m.Type == TableActionResponseT && m.TableActionResponse.TableAction.TableActionType == tableserver.ShowCards
+	})
+	if dupAliceErr.TableActionResponse.Err == "" {
+		t.Fatal("expected error when already-revealed all-in player calls ShowCards")
+	}
+
+	// Non-all-in caller Bob optionally clicks ShowCards during the runout (passing spoofed cards to verify server ignores them).
+	spoofed := []poker.Card{poker.NewCard("As"), poker.NewCard("Ah")}
+	_ = bobWS.WriteJSON(PlayerRequest{
+		Type: TableActionT,
+		TableAction: tableserver.TableAction{
+			TableActionType: tableserver.ShowCards,
+			Cards:           spoofed,
+		},
+	})
+	bobShowBroadcast := waitFor(aliceWS, "Bob optional ShowCards broadcast", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil &&
+			m.PlayerUpdate.Type == tableserver.TableUpdateT &&
+			m.PlayerUpdate.TableAction.TableActionType == tableserver.ShowCards &&
+			m.PlayerUpdate.TableAction.PlayerName == "ShowBob"
+	})
+	if bobShowBroadcast.PlayerUpdate.TableAction.Seat != 1 {
+		t.Fatalf("expected Bob ShowCards seat 1, got %d", bobShowBroadcast.PlayerUpdate.TableAction.Seat)
+	}
+	gotBobCards := bobShowBroadcast.PlayerUpdate.TableAction.Cards
+	if len(gotBobCards) != 2 || gotBobCards[0] != bobHole1[0] || gotBobCards[1] != bobHole1[1] {
+		t.Fatalf("expected authoritative Bob cards %v, got %v", bobHole1, gotBobCards)
+	}
+
+	_ = aliceWS.Close()
+	_ = bobWS.Close()
+	srv.Close()
+}
+
+func TestFoldWinOptionalShowCards(t *testing.T) {
+	_, srv := newTestGateway(t)
+
+	aliceCookie := loginTestUser(t, srv, "FoldAlice")
+	bobCookie := loginTestUser(t, srv, "FoldBob")
+
+	createReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/poker/tables",
+		strings.NewReader(`{"name":"FoldShowRoom","big_blind":20,"starting_chips":2000,"time_to_bet_seconds":0}`))
+	createReq.AddCookie(aliceCookie)
+	createResp, err := http.DefaultClient.Do(createReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", createResp.StatusCode)
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/poker/ws?table=FoldShowRoom"
+	dial := func(cookie *http.Cookie) *websocket.Conn {
+		hdr := http.Header{}
+		hdr.Add("Cookie", cookie.Name+"="+cookie.Value)
+		hdr.Set("Origin", srv.URL)
+		c, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+		if err != nil {
+			t.Fatalf("WS dial failed: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		var initMsg ServerToPlayer
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if err := c.ReadJSON(&initMsg); err != nil {
+			t.Fatalf("initial FullUpdate read failed: %v", err)
+		}
+		return c
+	}
+
+	waitFor := func(ws *websocket.Conn, desc string, pred func(ServerToPlayer) bool) ServerToPlayer {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			_ = ws.SetReadDeadline(deadline)
+			var msg ServerToPlayer
+			if err := ws.ReadJSON(&msg); err != nil {
+				t.Fatalf("timed out waiting for %s: %v", desc, err)
+			}
+			if pred(msg) {
+				return msg
+			}
+		}
+	}
+
+	aliceWS := dial(aliceCookie)
+	bobWS := dial(bobCookie)
+
+	_ = aliceWS.WriteJSON(PlayerRequest{Type: TableActionT, TableAction: tableserver.TableAction{TableActionType: tableserver.Sit, Seat: 0}})
+	_ = bobWS.WriteJSON(PlayerRequest{Type: TableActionT, TableAction: tableserver.TableAction{TableActionType: tableserver.Sit, Seat: 1}})
+	time.Sleep(80 * time.Millisecond)
+
+	_ = aliceWS.WriteJSON(PlayerRequest{Type: TableActionT, TableAction: tableserver.TableAction{TableActionType: tableserver.Start}})
+
+	aliceNH := waitFor(aliceWS, "Alice NewHand", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil && m.PlayerUpdate.Type == tableserver.NewHandUpdateT
+	})
+	bobNH := waitFor(bobWS, "Bob NewHand", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil && m.PlayerUpdate.Type == tableserver.NewHandUpdateT
+	})
+
+	betUpd := waitFor(aliceWS, "BetUpdateT", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil && m.PlayerUpdate.Type == tableserver.BetUpdateT
+	})
+
+	var folderWS, winnerWS *websocket.Conn
+	var winnerName string
+	var winnerSeat int
+	var winnerHole []poker.Card
+	if betUpd.PlayerUpdate.CurrentBetter == "FoldAlice" {
+		folderWS = aliceWS
+		winnerWS = bobWS
+		winnerName = "FoldBob"
+		winnerSeat = 1
+		winnerHole = bobNH.PlayerUpdate.Hole
+	} else {
+		folderWS = bobWS
+		winnerWS = aliceWS
+		winnerName = "FoldAlice"
+		winnerSeat = 0
+		winnerHole = aliceNH.PlayerUpdate.Hole
+	}
+
+	// Folder folds -> winner wins without showing by default.
+	_ = folderWS.WriteJSON(PlayerRequest{Type: RoundActionT, RoundAction: model.RoundAction{ActionType: model.Fold}})
+
+	ho := waitFor(folderWS, "HandOverUpdateT", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil && m.PlayerUpdate.Type == tableserver.HandOverUpdateT
+	})
+	if len(ho.PlayerUpdate.Winners) != 1 || len(ho.PlayerUpdate.Winners[0].Player.Hole) != 0 {
+		t.Fatalf("expected fold winner's hole cards hidden by default, got %+v", ho.PlayerUpdate.Winners)
+	}
+
+	// Winner optionally clicks ShowCards during the post-hand show window.
+	_ = winnerWS.WriteJSON(PlayerRequest{Type: TableActionT, TableAction: tableserver.TableAction{TableActionType: tableserver.ShowCards}})
+	showBroadcast := waitFor(folderWS, "fold winner ShowCards broadcast", func(m ServerToPlayer) bool {
+		return m.Type == PlayerUpdateT && m.PlayerUpdate != nil &&
+			m.PlayerUpdate.Type == tableserver.TableUpdateT &&
+			m.PlayerUpdate.TableAction.TableActionType == tableserver.ShowCards &&
+			m.PlayerUpdate.TableAction.PlayerName == winnerName
+	})
+	if showBroadcast.PlayerUpdate.TableAction.Seat != winnerSeat {
+		t.Fatalf("expected seat %d, got %d", winnerSeat, showBroadcast.PlayerUpdate.TableAction.Seat)
+	}
+	gotCards := showBroadcast.PlayerUpdate.TableAction.Cards
+	if len(gotCards) != 2 || gotCards[0] != winnerHole[0] || gotCards[1] != winnerHole[1] {
+		t.Fatalf("expected winner hole %v, got %v", winnerHole, gotCards)
+	}
+
+	// Duplicate ShowCards by the same winner in the same show window must be rejected.
+	_ = winnerWS.WriteJSON(PlayerRequest{Type: TableActionT, TableAction: tableserver.TableAction{TableActionType: tableserver.ShowCards}})
+	dupResp := waitFor(winnerWS, "duplicate ShowCards error", func(m ServerToPlayer) bool {
+		return m.Type == TableActionResponseT && m.TableActionResponse.TableAction.TableActionType == tableserver.ShowCards && m.TableActionResponse.Err != ""
+	})
+	if dupResp.TableActionResponse.Err == "" {
+		t.Fatal("expected error on duplicate ShowCards")
+	}
+
+	_ = aliceWS.Close()
+	_ = bobWS.Close()
+	srv.Close()
+}
+

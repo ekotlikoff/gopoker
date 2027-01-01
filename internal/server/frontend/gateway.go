@@ -800,7 +800,8 @@ func isAllowedWSTableAction(t tableserver.TableActionType) bool {
 		tableserver.UpdateBlinds,
 		tableserver.Rebuy,
 		tableserver.CancelStand,
-		tableserver.ToggleRebuy:
+		tableserver.ToggleRebuy,
+		tableserver.ShowCards:
 		return true
 	default:
 		return false

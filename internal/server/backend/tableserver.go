@@ -47,12 +47,14 @@ const (
 	CancelStand
 	// ToggleRebuy lets the table leader enable or disable player rebuys.
 	ToggleRebuy
+	// ShowCards lets a player voluntarily reveal their hole cards during an all-in runout or after the hand ends.
+	ShowCards
 
 	defaultBigBlind         = 20
 	defaultStartingChips    = 2000
 	defaultTimeToBet        = time.Second * 30
 	defaultTimeBetweenHands = time.Second * 5
-	foldTimeBetweenHands    = time.Second * 2
+	foldTimeBetweenHands    = time.Millisecond * 3500
 	maxTimeBetweenHands     = time.Second * 15
 	defaultTimeBetweenDeals = time.Millisecond * 850
 	allInTimeBetweenDeals   = time.Second * 2
@@ -148,6 +150,8 @@ type (
 		RoundEndedWithFold bool
 		// HandDone marks whether the hand is done.
 		HandDone bool
+		// BettingDone marks that all remaining betting is complete (e.g. all-in runout).
+		BettingDone bool `json:",omitempty"`
 		// Table contains the full table state, sent upon first connection.
 		Table SerializableTable
 		// TableAction is a table action that may be relevant to a client.
@@ -156,8 +160,12 @@ type (
 		StateUpdate StateUpdate
 		// ActiveSeats lists seats dealt into the active hand (for face-down card display).
 		ActiveSeats []int `json:",omitempty"`
-		// RevealedHands maps seat index to hole cards when players are all-in and betting is done.
+		// RevealedHands maps seat index to hole cards revealed during an all-in runout or via ShowCards.
 		RevealedHands map[int][]poker.Card `json:",omitempty"`
+	}
+	seatHole struct {
+		Seat  int
+		Cards []poker.Card
 	}
 	// Player is a struct representing a client, containing channels for communications
 	// between the client and the the TableServer.
@@ -213,6 +221,9 @@ type (
 		activeRemaining time.Duration
 		activeElapsed   time.Duration
 		activeStart     time.Time
+		handHoles       map[string]seatHole
+		shownSeats      map[int][]poker.Card
+		inShowWindow    bool
 	}
 	// TableServer is the server that orchestrates one or more ongoing Tables.
 	TableServer struct {
@@ -234,6 +245,7 @@ type (
 		PlayerName      string          `json:"playerName,omitempty"`
 		Amount          int             `json:"amount,omitempty"`
 		Enabled         bool            `json:"enabled,omitempty"`
+		Cards           []poker.Card    `json:"cards,omitempty"`
 		Password        string          `json:"-"`
 		player          *Player
 	}
@@ -789,6 +801,25 @@ func (ts *TableServer) Serve() {
 				table.sendPlayerUpdates(newTableUpdate(a))
 			}
 			ts.mutex.Unlock()
+		case ShowCards:
+			ts.mutex.Lock()
+			table := a.player.GetTable()
+			a.Cards = nil
+			if table == nil {
+				err = errors.New("you are not at a table")
+			} else {
+				seat, cards, sErr := table.handleShowCards(a.player)
+				if sErr != nil {
+					err = sErr
+				} else {
+					a.TableName = table.name
+					a.PlayerName = a.player.GetName()
+					a.Seat = seat
+					a.Cards = cards
+					table.sendPlayerUpdates(newTableUpdate(a))
+				}
+			}
+			ts.mutex.Unlock()
 		case Refresh:
 			update, uErr := a.player.NewFullUpdate()
 			if uErr != nil {
@@ -980,6 +1011,118 @@ func (t *Table) clearActiveTurn() {
 	t.activeStart = time.Time{}
 }
 
+func (t *Table) clearShowState() {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	t.handHoles = nil
+	t.shownSeats = nil
+	t.inShowWindow = false
+}
+
+func (t *Table) captureActiveHolesForShowWindow() {
+	activeBySeat := t.table.ActivePlayerHands()
+	players := t.table.GetPlayers()
+	holes := make(map[string]seatHole, len(activeBySeat))
+	for seat, cards := range activeBySeat {
+		if seat >= 0 && seat < len(players) && players[seat] != nil && len(cards) > 0 {
+			holes[players[seat].Name] = seatHole{
+				Seat:  seat,
+				Cards: append([]poker.Card(nil), cards...),
+			}
+		}
+	}
+	t.mutex.Lock()
+	t.handHoles = holes
+	t.mutex.Unlock()
+}
+
+func (t *Table) enterShowWindow(winners []model.Winner) {
+	t.mutex.Lock()
+	t.inShowWindow = true
+	for _, w := range winners {
+		if len(w.Player.Hole) > 0 {
+			if t.shownSeats == nil {
+				t.shownSeats = make(map[int][]poker.Card)
+			}
+			t.shownSeats[w.Player.SeatIndex] = append([]poker.Card(nil), w.Player.Hole...)
+		}
+	}
+	t.mutex.Unlock()
+}
+
+func (t *Table) revealedHandsLocked() map[int][]poker.Card {
+	var out map[int][]poker.Card
+	if t.playing && t.table.BettingDone() {
+		for seat, cards := range t.table.AllInPlayerHands() {
+			if out == nil {
+				out = make(map[int][]poker.Card)
+			}
+			out[seat] = append([]poker.Card(nil), cards...)
+		}
+	}
+	for seat, cards := range t.shownSeats {
+		if len(cards) > 0 {
+			if out == nil {
+				out = make(map[int][]poker.Card)
+			}
+			out[seat] = append([]poker.Card(nil), cards...)
+		}
+	}
+	return out
+}
+
+func (t *Table) revealedHandsForBroadcast() map[int][]poker.Card {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	return t.revealedHandsLocked()
+}
+
+func (t *Table) handleShowCards(p *Player) (int, []poker.Card, error) {
+	name := p.GetName()
+	seat := p.GetSeat()
+
+	// Case 1: Active player during an all-in runout (betting done, hand still dealing out)
+	if t.IsPlaying() && t.table.BettingDone() && !t.table.HandDone() {
+		allIn := t.table.AllInPlayerHands()
+		if _, alreadyAllIn := allIn[seat]; alreadyAllIn {
+			return -1, nil, errors.New("your cards are already shown")
+		}
+		active := t.table.ActivePlayerHands()
+		if cards, ok := active[seat]; ok && len(cards) > 0 {
+			cardsCopy := append([]poker.Card(nil), cards...)
+			t.mutex.Lock()
+			if _, alreadyShown := t.shownSeats[seat]; alreadyShown {
+				t.mutex.Unlock()
+				return -1, nil, errors.New("your cards are already shown")
+			}
+			if t.shownSeats == nil {
+				t.shownSeats = make(map[int][]poker.Card)
+			}
+			t.shownSeats[seat] = cardsCopy
+			t.mutex.Unlock()
+			return seat, cardsCopy, nil
+		}
+	}
+
+	// Case 2: Post-hand show window (e.g., won by fold or lost at showdown and mucked)
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	if t.inShowWindow {
+		if sh, ok := t.handHoles[name]; ok && len(sh.Cards) > 0 {
+			if _, alreadyShown := t.shownSeats[sh.Seat]; alreadyShown {
+				return -1, nil, errors.New("your cards are already shown")
+			}
+			cardsCopy := append([]poker.Card(nil), sh.Cards...)
+			if t.shownSeats == nil {
+				t.shownSeats = make(map[int][]poker.Card)
+			}
+			t.shownSeats[sh.Seat] = cardsCopy
+			return sh.Seat, cardsCopy, nil
+		}
+	}
+	return -1, nil, errors.New("you can only show cards during an all-in runout or right after a hand")
+}
+
 // SerializableTable creates a serializable version of the table state for a player, with only the information that player needs.
 func (t *Table) SerializableTable(p *Player) SerializableTable {
 	t.mutex.Lock()
@@ -991,10 +1134,7 @@ func (t *Table) SerializableTable(p *Player) SerializableTable {
 			elapsed = t.activeRemaining
 		}
 	}
-	var revealed map[int][]poker.Card
-	if t.playing && t.table.BettingDone() {
-		revealed = t.table.ActivePlayerHands()
-	}
+	revealed := t.revealedHandsLocked()
 	return SerializableTable{
 		Name:          t.name,
 		TableConfig:   t.tableConfig,
@@ -1188,6 +1328,7 @@ func (ts *TableServer) serveTable(t *Table) error {
 			log.Print(err)
 			return err
 		}
+		t.clearShowState()
 		if err := t.table.StartHand(); err != nil {
 			t.sendPlayerUpdates(newStateUpdate(true, nil))
 			t.setPlaying(false)
@@ -1202,16 +1343,18 @@ func (ts *TableServer) serveTable(t *Table) error {
 			t.handlePause()
 			t.clock.sleep(t.getTimeBetweenDeals(t.table.BettingDone()))
 			t.table.Deal()
+			bettingDone := t.table.BettingDone()
 			var revealed map[int][]poker.Card
-			if t.table.BettingDone() {
-				revealed = t.table.ActivePlayerHands()
+			if bettingDone {
+				revealed = t.revealedHandsForBroadcast()
 			}
-			t.sendPlayerUpdates(newDealUpdate(t.getBoard(), revealed))
+			t.sendPlayerUpdates(newDealUpdate(t.getBoard(), revealed, bettingDone))
 			t.listenForPlayerActions()
 			if len(t.table.Board()) == 5 {
 				t.table.SetHandDone(true)
 			}
 		}
+		t.captureActiveHolesForShowWindow()
 		winners, finalBetterCount, err := t.table.FinishHand()
 		if err != nil {
 			t.sendPlayerUpdates(newStateUpdate(true, nil))
@@ -1219,10 +1362,12 @@ func (ts *TableServer) serveTable(t *Table) error {
 			log.Println(err)
 			return err
 		}
+		t.enterShowWindow(winners)
 		log.Println("serveTable: hand over")
 		timeBetweenHands := t.getTimeBetweenHands(finalBetterCount, winners)
 		t.sendPlayerUpdates(newHandOverUpdate(winners, timeBetweenHands, t))
 		t.clock.sleep(timeBetweenHands)
+		t.clearShowState()
 		standers := t.table.HandleStanders()
 		for _, name := range standers {
 			if p := t.getPlayerByName(name); p != nil {
@@ -1309,11 +1454,12 @@ func (t *Table) sendNewHandUpdates(bb int, d string) {
 	wg.Wait()
 }
 
-func newDealUpdate(board []poker.Card, revealed map[int][]poker.Card) *PlayerUpdate {
+func newDealUpdate(board []poker.Card, revealed map[int][]poker.Card, bettingDone bool) *PlayerUpdate {
 	return &PlayerUpdate{
 		Type:          DealUpdateT,
 		Board:         append([]poker.Card(nil), board...),
 		RevealedHands: revealed,
+		BettingDone:   bettingDone,
 	}
 }
 
@@ -1388,8 +1534,10 @@ func newBetUpdate(p *Player, timeRemaining time.Duration, timeElapsed time.Durat
 
 func (t *Table) newRoundUpdate(a model.RoundAction, p *model.Player, roundDone, roundEndedWithFold, handDone bool) *PlayerUpdate {
 	var revealed map[int][]poker.Card
+	bettingDone := false
 	if roundDone && !roundEndedWithFold && t.table.BettingDone() {
-		revealed = t.table.ActivePlayerHands()
+		bettingDone = true
+		revealed = t.revealedHandsForBroadcast()
 	}
 	return &PlayerUpdate{
 		Type:               RoundUpdateT,
@@ -1403,6 +1551,7 @@ func (t *Table) newRoundUpdate(a model.RoundAction, p *model.Player, roundDone, 
 		RoundDone:          roundDone,
 		RoundEndedWithFold: roundEndedWithFold,
 		HandDone:           handDone,
+		BettingDone:        bettingDone,
 		RevealedHands:      revealed,
 	}
 }
@@ -1595,6 +1744,8 @@ func (t TableActionType) String() string {
 		return "CancelStand"
 	case ToggleRebuy:
 		return "ToggleRebuy"
+	case ShowCards:
+		return "ShowCards"
 	default:
 		return "Unknown"
 	}

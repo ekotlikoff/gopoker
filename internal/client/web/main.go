@@ -86,6 +86,7 @@ type Client struct {
 	betButton          js.Value
 	foldButton         js.Value
 	allInButton        js.Value
+	showCardsButton    js.Value
 	betSlider          js.Value
 	betInput           js.Value
 	betTimer           js.Value
@@ -131,6 +132,7 @@ func makeClient() *Client {
 		betButton:          d.Call("getElementById", "bet_button"),
 		foldButton:         d.Call("getElementById", "fold_button"),
 		allInButton:        d.Call("getElementById", "all_in_button"),
+		showCardsButton:    d.Call("getElementById", "show_cards_button"),
 		betSlider:          d.Call("getElementById", "bet_slider"),
 		betInput:           d.Call("getElementById", "current_bet_amount"),
 		chipCountModal:     d.Call("getElementById", "chip_count_modal"),
@@ -178,6 +180,7 @@ func (c *Client) initLobby() {
 	c.betButton.Set("onclick", js.FuncOf(c.bet))
 	c.foldButton.Set("onclick", js.FuncOf(c.fold))
 	c.allInButton.Set("onclick", js.FuncOf(c.allIn))
+	c.showCardsButton.Set("onclick", js.FuncOf(c.showCards))
 
 	c.betSlider.Set("oninput", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
 		val, err := strconv.Atoi(c.betSlider.Get("value").String())
@@ -948,6 +951,7 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 		case tableserver.NewHandUpdateT:
 			c.table.Playing = true
 			c.boardCount = 0
+			c.setShowCardsVisible(false)
 			c.logAction("New hand dealt.")
 			c.clearAllSeatCards()
 			c.clearActiveTurn()
@@ -1018,6 +1022,7 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 				if c.player != nil && pu.CurrentBetter == c.player.Name {
 					c.document.Call("getElementById", "player_hand").Set("textContent", "")
 					c.document.Call("getElementById", "player_controls").Get("classList").Call("add", "hidden")
+					c.setShowCardsVisible(false)
 				}
 			case model.Check:
 				c.logAction(fmt.Sprintf("%s checks.", pu.CurrentBetter))
@@ -1057,6 +1062,9 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 			if len(pu.RevealedHands) > 0 {
 				c.renderRevealedHands(pu.RevealedHands)
 			}
+			if pu.BettingDone && !pu.HandDone && c.sitting && c.player != nil && c.activeSeats[c.player.SeatIndex] && !c.revealedSeats[c.player.SeatIndex] {
+				c.setShowCardsVisible(true)
+			}
 			c.renderPot(pu.Pot)
 			c.renderFunds(pu.CurrentFunds)
 			c.refreshRebuyButton()
@@ -1068,8 +1076,12 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 			if len(pu.RevealedHands) > 0 {
 				c.renderRevealedHands(pu.RevealedHands)
 			}
+			if pu.BettingDone && !pu.HandDone && c.sitting && c.player != nil && c.activeSeats[c.player.SeatIndex] && !c.revealedSeats[c.player.SeatIndex] {
+				c.setShowCardsVisible(true)
+			}
 		case tableserver.HandOverUpdateT:
 			c.clearActiveTurn()
+			wasActive := c.sitting && c.player != nil && c.activeSeats[c.player.SeatIndex]
 			c.activeSeats = make(map[int]bool)
 			c.document.Call("getElementById", "player_controls").Get("classList").Call("add", "hidden")
 			for _, winner := range pu.Winners {
@@ -1082,6 +1094,11 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 						c.renderSeatCards(winner.Player.SeatIndex, winner.Player.Hole)
 					}
 				}
+			}
+			if wasActive && c.player != nil && !c.revealedSeats[c.player.SeatIndex] {
+				c.setShowCardsVisible(true)
+			} else {
+				c.setShowCardsVisible(false)
 			}
 			delayMs := pu.TimeBetweenHands.Milliseconds() / 3
 			if delayMs > 750 {
@@ -1134,6 +1151,7 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 		case tableserver.Leave:
 			c.table = tableserver.SerializableTable{}
 			c.pendingStand = false
+			c.setShowCardsVisible(false)
 			if !c.conn.IsUndefined() && !c.conn.IsNull() {
 				c.conn.Call("close")
 			} else {
@@ -1746,6 +1764,7 @@ func (c *Client) handleTableUpdate(action tableserver.TableAction) {
 		if c.player != nil && action.PlayerName == c.player.Name {
 			c.myFunds = prevFunds
 			c.pendingStand = false
+			c.setShowCardsVisible(false)
 			seat := c.document.Call("getElementById", fmt.Sprintf("seat_%d", c.player.SeatIndex))
 			seat.Call("querySelector", ".seat-nameplate").Get("classList").Call("remove", "current-player")
 			c.sitting = false
@@ -1800,6 +1819,14 @@ func (c *Client) handleTableUpdate(action tableserver.TableAction) {
 		}
 		c.syncRebuyToggleUI()
 		c.refreshRebuyButton()
+	case tableserver.ShowCards:
+		if len(action.Cards) > 0 {
+			c.renderSeatCards(action.Seat, action.Cards)
+			c.logAction(fmt.Sprintf("%s shows %s.", action.PlayerName, c.formatCards(action.Cards)))
+		}
+		if c.player != nil && action.PlayerName == c.player.Name {
+			c.setShowCardsVisible(false)
+		}
 	case tableserver.Kick:
 		if c.player != nil && action.PlayerName == c.player.Name {
 			if !c.table.Playing {
@@ -1859,6 +1886,7 @@ func (c *Client) handleStateUpdate(stateUpdate tableserver.StateUpdate) {
 		c.table.Paused = false
 		c.boardCount = 0
 		c.pendingStand = false
+		c.setShowCardsVisible(false)
 		c.activeSeats = make(map[int]bool)
 		c.clearAllSeatCards()
 		c.clearActiveTurn()
@@ -2013,6 +2041,7 @@ func (c *Client) renderFullTable(table tableserver.SerializableTable) {
 	c.sitting = false
 	c.pendingStand = false
 	c.boardCount = 0
+	c.setShowCardsVisible(false)
 	c.activeSeats = make(map[int]bool)
 	c.clearAllSeatCards()
 	c.clearActiveTurn()
@@ -2127,6 +2156,10 @@ func (c *Client) renderFullTable(table tableserver.SerializableTable) {
 
 	if len(table.RevealedHands) > 0 {
 		c.renderRevealedHands(table.RevealedHands)
+	}
+	if table.Playing && table.Table.Hand != nil && table.Table.Hand.BettingDone && !table.Table.Hand.HandDone &&
+		c.sitting && c.player != nil && c.activeSeats[c.player.SeatIndex] && !c.revealedSeats[c.player.SeatIndex] {
+		c.setShowCardsVisible(true)
 	}
 
 	c.syncRebuyToggleUI()
@@ -2508,6 +2541,39 @@ func (c *Client) fold(this js.Value, args []js.Value) interface{} {
 func (c *Client) allIn(this js.Value, args []js.Value) interface{} {
 	c.send(gateway.PlayerRequest{Type: gateway.RoundActionT, RoundAction: model.RoundAction{ActionType: model.AllIn}})
 	return nil
+}
+
+func (c *Client) setShowCardsVisible(visible bool) {
+	if c.showCardsButton.IsNull() || c.showCardsButton.IsUndefined() {
+		return
+	}
+	if visible {
+		c.showCardsButton.Get("classList").Call("remove", "hidden")
+	} else {
+		c.showCardsButton.Get("classList").Call("add", "hidden")
+	}
+}
+
+func (c *Client) showCards(this js.Value, args []js.Value) interface{} {
+	c.setShowCardsVisible(false)
+	c.send(gateway.PlayerRequest{
+		Type:        gateway.TableActionT,
+		TableAction: tableserver.TableAction{TableActionType: tableserver.ShowCards, TableName: c.table.Name},
+	})
+	return nil
+}
+
+func (c *Client) formatCards(cards []poker.Card) string {
+	parts := make([]string, 0, len(cards))
+	for _, card := range cards {
+		rank := int(card.Rank())
+		r := "?"
+		if rank >= 0 && rank < len(strRanks) {
+			r = string(strRanks[rank])
+		}
+		parts = append(parts, r+prettySuits[card.Suit()])
+	}
+	return strings.Join(parts, " ")
 }
 
 func (c *Client) start(this js.Value, args []js.Value) interface{} {
