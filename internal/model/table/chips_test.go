@@ -123,3 +123,40 @@ func TestOrderPayoutsLargestFirst(t *testing.T) {
 		t.Fatalf("unexpected tie-break order: %+v, %+v", ordered[1], ordered[2])
 	}
 }
+
+func TestActiveSubPotsMatchesDistributePotIndex(t *testing.T) {
+	p1 := NewPlayerWithFunds("ShortStack", 0)
+	p1.SeatIndex = 0
+	p2 := NewPlayerWithFunds("MidStack", 0)
+	p2.SeatIndex = 1
+	p3 := NewPlayerWithFunds("DeepStack", 0)
+	p3.SeatIndex = 2
+
+	// Typical all-in state after createSidePot: MainPot is empty, two non-empty SidePots exist.
+	hand := &Hand{
+		Pot: Pot{
+			MainPot: SubPot{Pot: 0, Players: map[string]struct{}{}},
+			SidePots: []SubPot{
+				{Pot: 600, Players: map[string]struct{}{"ShortStack": {}, "MidStack": {}, "DeepStack": {}}},
+				{Pot: 400, Players: map[string]struct{}{"MidStack": {}, "DeepStack": {}}},
+			},
+		},
+	}
+
+	active := hand.Pot.ActiveSubPots()
+	if len(active) != 2 || active[0].Pot != 600 || active[1].Pot != 400 {
+		t.Fatalf("expected ActiveSubPots [600, 400], got %+v", active)
+	}
+
+	winners := hand.distributePots([][]*Player{{p1}, {p2}, {p3}})
+	if len(winners) != 2 {
+		t.Fatalf("expected 2 winners, got %d", len(winners))
+	}
+	if winners[0].PotIndex != 0 || winners[0].Winnings != 600 || winners[0].Player.Name != "ShortStack" {
+		t.Fatalf("expected pot 0 -> ShortStack $600, got %+v", winners[0])
+	}
+	if winners[1].PotIndex != 1 || winners[1].Winnings != 400 || winners[1].Player.Name != "MidStack" {
+		t.Fatalf("expected pot 1 -> MidStack $400, got %+v", winners[1])
+	}
+}
+
