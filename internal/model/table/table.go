@@ -230,9 +230,9 @@ func (t *Table) SitDown(p *Player, seat int) error {
 		return fmt.Errorf("Player already sitting")
 	} else if p.Funds < t.TableConfig.MinBet {
 		return fmt.Errorf("Player has insufficient funds to sit (%d < %d)", p.Funds, t.TableConfig.MinBet)
-	} else if seat >= MaxTableSize {
+	} else if seat < 0 || seat >= MaxTableSize {
 		return errors.New("Seat, " + fmt.Sprint(seat) +
-			" is greater than max table size, " + fmt.Sprint(MaxTableSize))
+			" is out of bounds for max table size, " + fmt.Sprint(MaxTableSize))
 	} else if t.Players[seat] == nil {
 		t.Players[seat] = p
 		delete(t.Standers, p.Name)

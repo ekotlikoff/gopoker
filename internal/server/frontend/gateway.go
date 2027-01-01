@@ -7,12 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
 
 	model "github.com/ekotlikoff/gopoker/internal/model/table"
 	tableserver "github.com/ekotlikoff/gopoker/internal/server/backend"
@@ -24,11 +29,17 @@ import (
 )
 
 const (
-	acceptableRequestPeriodMS   = 100
-	maxBurstOfRequests          = 10
+	acceptableRequestPeriodMS   = 50
+	maxBurstOfRequests          = 40
 	maxTimeToWaitForRateLimiter = 2 * time.Second
+	sessionCookieName           = "poker_session_token"
+	sessionTTLSeconds           = 1800
+	maxJSONBodyBytes            = 4096
+	maxNameLength               = 32
+	wsMaxMessageBytes           = 16384
+	wsWriteWait                 = 10 * time.Second
 	// Time allowed to read the next pong message from the peer
-	pongWait = 5 * time.Second
+	pongWait = 30 * time.Second
 
 	// Send pings to peer with this period. Must be less than pongWait
 	pingPeriod = (pongWait * 7) / 10
@@ -52,7 +63,11 @@ const (
 	PlayerUpdateT
 )
 
-var upgrader = websocket.Upgrader{}
+var upgrader = websocket.Upgrader{
+	ReadBufferSize:  4096,
+	WriteBufferSize: 4096,
+	CheckOrigin:     checkSameOrigin,
+}
 
 var (
 	sessionCache *TTLMap
@@ -113,7 +128,10 @@ var (
 )
 
 func init() {
-	sessionCache = NewTTLMap(50, 1800, 10)
+	sessionCache = NewTTLMap(50, sessionTTLSeconds, 10)
+	for i := 0; i < maxBurstOfRequests; i++ {
+		rateLimiter <- time.Now()
+	}
 	prometheus.MustRegister(gatewayResponseMetric)
 	prometheus.MustRegister(gatewayResponseDurationMetric)
 	prometheus.MustRegister(gatewaySessionMetric)
@@ -144,7 +162,7 @@ type (
 	}
 	// PlayerRequestType is the type of reqeuest sent from the client.
 	PlayerRequestType int
-	// PlayerRequest are the requests players send to the server.
+	// PlayerRequest are the requests players send to the client.
 	PlayerRequest struct {
 		Type        PlayerRequestType
 		RoundAction model.RoundAction
@@ -152,45 +170,72 @@ type (
 	}
 )
 
-// Serve static files and proxy to the different backends
-func (gw *Gateway) Serve() {
-	cleanupChan := make(chan struct{})
-	setupRateLimiter(cleanupChan)
+// Handler constructs the HTTP router for the poker gateway.
+func (gw *Gateway) Handler() http.Handler {
 	mux := http.NewServeMux()
 	bp := gw.BasePath
 	if len(bp) > 0 && (bp[len(bp)-1:] == "/" || bp[0:1] != "/") {
 		panic("Invalid gateway base path")
 	}
-	middleware := func(handler http.Handler) http.HandlerFunc {
-		return prometheusMiddleware(rateLimiterMiddleware(handler))
+	staticFS, err := fs.Sub(webStaticFS, "static")
+	if err != nil {
+		panic(fmt.Sprintf("failed to load static filesystem: %v", err))
 	}
-	mux.Handle(bp+"/", middleware(http.HandlerFunc(gw.handleWebRoot)))
-	mux.Handle(bp+"/gopokerclient.wasm", middleware(http.HandlerFunc(
-		func(w http.ResponseWriter, r *http.Request) {
-			http.ServeFile(w, r, os.Getenv("HOME")+"/bin/gopokerclient.wasm")
+	fileServer := http.FileServer(http.FS(staticFS))
+	if len(bp) > 0 {
+		fileServer = http.StripPrefix(bp, fileServer)
+	}
+	middleware := func(route string, handler http.Handler) http.HandlerFunc {
+		return prometheusMiddleware(route, rateLimiterMiddleware(handler))
+	}
+	mux.Handle(bp+"/", middleware("static", fileServer))
+	if len(bp) > 0 {
+		mux.Handle(bp, middleware("static", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, bp+"/", http.StatusMovedPermanently)
 		})))
-	mux.Handle(bp+"/session", middleware(http.HandlerFunc(Session)))
-	mux.Handle(bp+"/tables", middleware(http.HandlerFunc(gw.Tables)))
-	mux.Handle(bp+"/ws", middleware(http.HandlerFunc(gw.Websocket)))
-	mux.Handle(bp+"/login", middleware(http.HandlerFunc(gw.login)))
+	}
+	mux.Handle(bp+"/gopokerclient.wasm", middleware("wasm", http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			http.ServeFile(w, r, filepath.Join(os.Getenv("HOME"), "bin", "gopokerclient.wasm"))
+		})))
+	mux.Handle(bp+"/session", middleware("session", http.HandlerFunc(Session)))
+	mux.Handle(bp+"/tables", middleware("tables", http.HandlerFunc(gw.Tables)))
+	mux.Handle(bp+"/ws", middleware("ws", http.HandlerFunc(gw.Websocket)))
+	mux.Handle(bp+"/login", middleware("login", http.HandlerFunc(gw.login)))
 	// Prometheus metrics endpoint
-	mux.Handle(bp+"/metrics", middleware(
-		promhttp.Handler()))
-	log.Println("Gateway server listening on port", gw.Port, "...")
-	http.ListenAndServe(":"+strconv.Itoa(gw.Port), mux)
+	mux.Handle(bp+"/metrics", middleware("metrics", promhttp.Handler()))
+	return mux
+}
+
+// Serve static files and proxy to the different backends
+func (gw *Gateway) Serve() {
+	cleanupChan := make(chan struct{})
+	setupRateLimiter(cleanupChan)
+	server := &http.Server{
+		Addr:              "127.0.0.1:" + strconv.Itoa(gw.Port),
+		Handler:           gw.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+	log.Println("Gateway server listening on 127.0.0.1:" + strconv.Itoa(gw.Port) + " ...")
+	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Println("Gateway server error:", err)
+	}
 	close(cleanupChan)
 }
 
 func setupRateLimiter(cleanupChan chan struct{}) {
-	for i := 0; i < maxBurstOfRequests; i++ {
-		rateLimiter <- time.Now()
-	}
 	go func() {
 		ticker := time.NewTicker(acceptableRequestPeriodMS * time.Millisecond)
 		defer ticker.Stop()
-		for t := range ticker.C {
+		for {
 			select {
-			case rateLimiter <- t:
+			case t := <-ticker.C:
+				select {
+				case rateLimiter <- t:
+				default:
+				}
 			case <-cleanupChan:
 				return
 			}
@@ -198,14 +243,29 @@ func setupRateLimiter(cleanupChan chan struct{}) {
 	}()
 }
 
-func (gw *Gateway) handleWebRoot(w http.ResponseWriter, r *http.Request) {
-	bp := gw.BasePath
-	if len(bp) > 0 && len(r.URL.Path) > len(bp) && r.URL.Path[0:len(bp)] == bp {
-		r.URL.Path = "/static" + r.URL.Path[len(bp):]
-	} else {
-		r.URL.Path = "/static" + r.URL.Path // This is a hack to get the embedded path
+func validateName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	if len(name) == 0 || len(name) > maxNameLength {
+		return "", fmt.Errorf("name must be 1 to %d characters", maxNameLength)
 	}
-	http.FileServer(http.FS(webStaticFS)).ServeHTTP(w, r)
+	for _, r := range name {
+		if !unicode.IsPrint(r) || r == '<' || r == '>' {
+			return "", errors.New("name contains invalid characters")
+		}
+	}
+	return name, nil
+}
+
+func checkSameOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
 }
 
 // Tables handles the /tables endpoint
@@ -231,6 +291,7 @@ func (gw *Gateway) getTables(w http.ResponseWriter, _ *http.Request) {
 			IsPlaying:    table.IsPlaying(),
 		})
 	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	if err := json.NewEncoder(w).Encode(tableSummaries); err != nil {
 		log.Println(err)
 		w.WriteHeader(http.StatusInternalServerError)
@@ -238,6 +299,12 @@ func (gw *Gateway) getTables(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (gw *Gateway) login(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req struct {
 		Username string `json:"username"`
 	}
@@ -249,8 +316,9 @@ func (gw *Gateway) login(w http.ResponseWriter, r *http.Request) {
 	player := getPlayerFromSession(r)
 
 	if player == nil {
-		if req.Username == "" {
-			http.Error(w, "Missing username", http.StatusBadRequest)
+		username, err := validateName(req.Username)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		sessionToken, err := uuid.NewV4()
@@ -259,7 +327,7 @@ func (gw *Gateway) login(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sessionTokenStr := sessionToken.String()
-		player = tableserver.NewPlayer(req.Username)
+		player = tableserver.NewPlayer(username)
 		err = sessionCache.Put(sessionTokenStr, player)
 		if errors.Is(err, ErrUsernameTaken) {
 			http.Error(w, "Username Taken", http.StatusBadRequest)
@@ -269,15 +337,26 @@ func (gw *Gateway) login(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Failed to store session token in sessionCache", http.StatusInternalServerError)
 			return
 		}
+		cookiePath := gw.BasePath + "/"
+		if gw.BasePath == "" {
+			cookiePath = "/"
+		}
+		isSecure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 		http.SetCookie(w, &http.Cookie{
-			Name:    "session_token",
-			Value:   sessionTokenStr,
-			Expires: time.Now().Add(1800 * time.Second),
+			Name:     sessionCookieName,
+			Value:    sessionTokenStr,
+			Path:     cookiePath,
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+			Secure:   isSecure,
+			MaxAge:   sessionTTLSeconds,
+			Expires:  time.Now().Add(sessionTTLSeconds * time.Second),
 		})
 	}
 }
 
 func (gw *Gateway) createTable(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req struct {
 		Name string `json:"name"`
 	}
@@ -293,20 +372,24 @@ func (gw *Gateway) createTable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	action := tableserver.CreateTableAction(req.Name, player)
+	tableName, err := validateName(req.Name)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	action := tableserver.CreateTableAction(tableName, player)
 	gw.TableServer.SendTableAction(action)
 	resp := player.GetTableResponse()
 	if resp.Err != "" {
 		log.Println(resp.Err)
-		w.WriteHeader(http.StatusInternalServerError)
-		w.Write([]byte(resp.Err))
+		http.Error(w, resp.Err, http.StatusBadRequest)
 		return
 	}
-	gw.TableServer.SendTableAction(tableserver.JoinTableAction(req.Name, player))
+	gw.TableServer.SendTableAction(tableserver.JoinTableAction(tableName, player))
 	resp = player.GetTableResponse()
 	if resp.Err != "" {
-		w.WriteHeader(http.StatusInternalServerError)
-		w.Write([]byte(resp.Err))
+		http.Error(w, resp.Err, http.StatusBadRequest)
 		return
 	}
 
@@ -331,7 +414,6 @@ func getSession(w http.ResponseWriter, r *http.Request) {
 	if player == nil {
 		return
 	} else if player.GetTable() == nil {
-		log.Println("Found session,", player.GetName())
 		currentMatchResponse = SessionResponse{
 			Credentials: Credentials{Username: player.GetName()},
 		}
@@ -343,6 +425,7 @@ func getSession(w http.ResponseWriter, r *http.Request) {
 			Table:       table.SerializableTable(player),
 		}
 	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	if err := json.NewEncoder(w).Encode(currentMatchResponse); err != nil {
 		log.Println(err)
 		w.WriteHeader(http.StatusInternalServerError)
@@ -350,14 +433,13 @@ func getSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func getPlayerFromSession(r *http.Request) *tableserver.Player {
-	c, err := r.Cookie("session_token")
+	c, err := r.Cookie(sessionCookieName)
 	if err != nil {
 		return nil
 	}
 	sessionToken := c.Value
 	player, err := sessionCache.Get(sessionToken)
 	if err != nil {
-		log.Println("ERROR token is invalid in cache:", err)
 		return nil
 	}
 	return player
@@ -370,8 +452,7 @@ func GetSession(w http.ResponseWriter, r *http.Request) *tableserver.Player {
 	defer getSessionSpan.Finish()
 	player := getPlayerFromSession(r)
 	if player == nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		w.Write([]byte("Missing session_token"))
+		http.Error(w, "Missing session", http.StatusUnauthorized)
 	}
 	return player
 }
@@ -407,10 +488,14 @@ func (gw *Gateway) Websocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	table := r.URL.Query().Get("table")
+	table := strings.TrimSpace(r.URL.Query().Get("table"))
+	if table == "" {
+		http.Error(w, "Missing table name", http.StatusBadRequest)
+		return
+	}
 	if player.GetTable() != nil && player.GetTable().Name() != table {
 		log.Println("Player is already at a table")
-		w.WriteHeader(http.StatusBadRequest)
+		http.Error(w, "Player is already at another table", http.StatusBadRequest)
 		return
 	}
 	if player.GetTable() == nil {
@@ -418,8 +503,7 @@ func (gw *Gateway) Websocket(w http.ResponseWriter, r *http.Request) {
 		gw.TableServer.SendTableAction(tableserver.JoinTableAction(table, player))
 		resp := player.GetTableResponse()
 		if resp.Err != "" {
-			w.WriteHeader(http.StatusInternalServerError)
-			w.Write([]byte(resp.Err))
+			http.Error(w, resp.Err, http.StatusNotFound)
 			return
 		}
 	}
@@ -427,7 +511,6 @@ func (gw *Gateway) Websocket(w http.ResponseWriter, r *http.Request) {
 	c, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		log.Println("Upgrade error:", err)
-		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 	defer c.Close()
@@ -448,6 +531,7 @@ func writeLoop(c *websocket.Conn, player *tableserver.Player) {
 		log.Println(err)
 		return
 	}
+	_ = c.SetWriteDeadline(time.Now().Add(wsWriteWait))
 	if err := c.WriteJSON(ServerToPlayer{Type: PlayerUpdateT, PlayerUpdate: update}); err != nil {
 		log.Println("Write error:", err)
 		return
@@ -462,13 +546,13 @@ func writeLoop(c *websocket.Conn, player *tableserver.Player) {
 			update.Type = PlayerUpdateT
 			update.PlayerUpdate = u
 		case u := <-player.RoundResponseChan():
-			log.Println(u)
 			update.Type = RoundActionResponseT
 			update.RoundActionResponse = u
 		case u := <-player.TableResponseChan():
 			update.Type = TableActionResponseT
 			update.TableActionResponse = u
 		case <-ticker.C:
+			_ = c.SetWriteDeadline(time.Now().Add(wsWriteWait))
 			if err := c.WriteMessage(websocket.PingMessage, nil); err != nil {
 				log.Println("Write PingMessage error:", err)
 				return
@@ -476,6 +560,7 @@ func writeLoop(c *websocket.Conn, player *tableserver.Player) {
 			continue
 		}
 
+		_ = c.SetWriteDeadline(time.Now().Add(wsWriteWait))
 		if err := c.WriteJSON(update); err != nil {
 			log.Println("Write error:", err)
 			return
@@ -485,6 +570,11 @@ func writeLoop(c *websocket.Conn, player *tableserver.Player) {
 
 func readLoop(c *websocket.Conn, player *tableserver.Player, ts *tableserver.TableServer, waitc chan struct{}) {
 	defer c.Close()
+	c.SetReadLimit(wsMaxMessageBytes)
+	_ = c.SetReadDeadline(time.Now().Add(pongWait))
+	c.SetPongHandler(func(string) error {
+		return c.SetReadDeadline(time.Now().Add(pongWait))
+	})
 	for {
 		var req PlayerRequest
 		if err := c.ReadJSON(&req); err != nil {
@@ -511,25 +601,23 @@ func rateLimiterMiddleware(handler http.Handler) http.HandlerFunc {
 		case <-rateLimiter:
 			handler.ServeHTTP(w, r)
 		case <-time.After(maxTimeToWaitForRateLimiter):
-			// TODO once we add per-session rate limiting we should consider a
-			// different status code for this global rate limiting.
-			w.WriteHeader(429)
+			w.WriteHeader(http.StatusTooManyRequests)
 		}
 	}
 }
 
 // prometheusMiddleware handles the request by passing it to the real
 // handler and creating time series with the request details
-func prometheusMiddleware(handler http.Handler) http.HandlerFunc {
+func prometheusMiddleware(route string, handler http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		sw := statusWriter{ResponseWriter: w}
+		sw := statusWriter{ResponseWriter: w, status: http.StatusOK}
 		handler.ServeHTTP(&sw, r)
 		duration := time.Since(start)
 		gatewayResponseMetric.WithLabelValues(
-			r.URL.Path, r.Method, fmt.Sprintf("%d", sw.status)).Inc()
-		gatewayResponseDurationMetric.WithLabelValues(r.URL.Path, r.Method,
-			fmt.Sprintf("%d", sw.status)).Observe(duration.Seconds())
+			route, r.Method, strconv.Itoa(sw.status)).Inc()
+		gatewayResponseDurationMetric.WithLabelValues(route, r.Method,
+			strconv.Itoa(sw.status)).Observe(duration.Seconds())
 	}
 }
 

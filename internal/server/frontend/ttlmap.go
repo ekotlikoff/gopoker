@@ -16,11 +16,16 @@ type item struct {
 	lastAccess int64
 }
 
+const defaultMaxSessions = 10000
+
 // TTLMap is a map with a TTL and prevents duplicate usernames.
 type TTLMap struct {
-	m         map[string]*item
-	usernames map[string]struct{}
-	l         sync.Mutex
+	m          map[string]*item
+	usernames  map[string]struct{}
+	maxEntries int
+	l          sync.Mutex
+	stopCh     chan struct{}
+	stopOnce   sync.Once
 }
 
 // ErrUsernameTaken means the username is currently taken and unavailable for use.
@@ -28,21 +33,42 @@ var ErrUsernameTaken = errors.New("username taken")
 
 // NewTTLMap creates a new map
 func NewTTLMap(ln int, maxTTL int, gcFrequencySecs int) (m *TTLMap) {
-	m = &TTLMap{m: make(map[string]*item, ln), usernames: make(map[string]struct{}, ln)}
+	if gcFrequencySecs <= 0 {
+		gcFrequencySecs = 10
+	}
+	m = &TTLMap{
+		m:          make(map[string]*item, ln),
+		usernames:  make(map[string]struct{}, ln),
+		maxEntries: defaultMaxSessions,
+		stopCh:     make(chan struct{}),
+	}
 	go func() {
-		gcFrequency := time.Tick(time.Second * time.Duration(gcFrequencySecs))
-		for now := range gcFrequency {
-			m.l.Lock()
-			for k, v := range m.m {
-				if now.Unix()-v.lastAccess > int64(maxTTL) {
-					delete(m.m, k)
-					delete(m.usernames, v.value.GetName())
+		ticker := time.NewTicker(time.Second * time.Duration(gcFrequencySecs))
+		defer ticker.Stop()
+		for {
+			select {
+			case now := <-ticker.C:
+				m.l.Lock()
+				for k, v := range m.m {
+					if now.Unix()-v.lastAccess > int64(maxTTL) {
+						delete(m.m, k)
+						delete(m.usernames, v.value.GetName())
+					}
 				}
+				m.l.Unlock()
+			case <-m.stopCh:
+				return
 			}
-			m.l.Unlock()
 		}
 	}()
 	return
+}
+
+// Close stops the background expiration goroutine.
+func (m *TTLMap) Close() {
+	m.stopOnce.Do(func() {
+		close(m.stopCh)
+	})
 }
 
 // Len returns the length of the map
@@ -58,6 +84,9 @@ func (m *TTLMap) Put(k string, v *tableserver.Player) error {
 	defer m.l.Unlock()
 	if _, ok := m.usernames[v.GetName()]; ok {
 		return fmt.Errorf("%w: %s", ErrUsernameTaken, v.GetName())
+	}
+	if m.maxEntries > 0 && len(m.m) >= m.maxEntries {
+		return errors.New("session cache capacity reached")
 	}
 	_, ok := m.m[k]
 	if !ok {

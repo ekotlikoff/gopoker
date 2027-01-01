@@ -250,8 +250,12 @@ func (c *Client) connect(tableName string) {
 	}
 	host := js.Global().Get("location").Get("host").String()
 	pathname := js.Global().Get("location").Get("pathname").String()
+	if !strings.HasSuffix(pathname, "/") {
+		pathname += "/"
+	}
+	encodedTable := js.Global().Call("encodeURIComponent", tableName).String()
 
-	c.conn = js.Global().Get("WebSocket").New(protocol + "://" + host + pathname + "ws?table=" + tableName)
+	c.conn = js.Global().Get("WebSocket").New(protocol + "://" + host + pathname + "ws?table=" + encodedTable)
 	if c.conn.IsUndefined() {
 		log.Println("Websocket connection is undefined.")
 		c.showLobby()
@@ -265,6 +269,10 @@ func (c *Client) connect(tableName string) {
 	c.conn.Set("onclose", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
 		log.Println("Websocket connection closed, returning to lobby")
 		c.showLobby()
+		go func() {
+			c.getTables()
+			c.renderTables()
+		}()
 		return nil
 	}))
 }
@@ -276,7 +284,12 @@ func (c *Client) logAction(message string) {
 		c.actionLog = c.actionLog[len(c.actionLog)-50 : len(c.actionLog)]
 	}
 	actionLog := c.document.Call("getElementById", "action_log")
-	actionLog.Set("innerHTML", strings.Join(c.actionLog, "<br>"))
+	actionLog.Set("textContent", "")
+	for _, entry := range c.actionLog {
+		line := c.document.Call("createElement", "div")
+		line.Set("textContent", entry)
+		actionLog.Call("appendChild", line)
+	}
 	actionLog.Set("scrollTop", actionLog.Get("scrollHeight"))
 }
 
@@ -337,6 +350,7 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 			c.table = update.PlayerUpdate.Table
 		case tableserver.NewHandUpdateT:
 			c.logAction("New hand dealt.")
+			c.clearAllSeatCards()
 			communityCardsDiv := c.document.Call("getElementById", "community_cards")
 			communityCardsDiv.Set("innerHTML", "")
 			c.renderDealer(update.PlayerUpdate.Dealer)
@@ -386,11 +400,22 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 			} else if !update.PlayerUpdate.HandDone && update.PlayerUpdate.RoundAction.ActionType != model.Fold {
 				c.renderBets(update.PlayerUpdate.CurrentBets)
 			}
+			if len(update.PlayerUpdate.RevealedHands) > 0 {
+				c.renderRevealedHands(update.PlayerUpdate.RevealedHands)
+			}
 			c.renderPot(update.PlayerUpdate.Pot)
 			c.renderFunds(update.PlayerUpdate.CurrentFunds)
 		case tableserver.DealUpdateT:
 			c.renderCommunityCards(update.PlayerUpdate.Board)
+			if len(update.PlayerUpdate.RevealedHands) > 0 {
+				c.renderRevealedHands(update.PlayerUpdate.RevealedHands)
+			}
 		case tableserver.HandOverUpdateT:
+			for _, winner := range update.PlayerUpdate.Winners {
+				if winner.Winnings > 0 && len(winner.Player.Hole) > 0 {
+					c.renderSeatCards(winner.Player.SeatIndex, winner.Player.Hole)
+				}
+			}
 			js.Global().Call("setTimeout", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
 				var slidBetsToWinner bool
 				winnerMap := make(map[string]int)
@@ -630,6 +655,7 @@ func (c *Client) handleTableUpdate(action tableserver.TableAction) {
 
 func (c *Client) handleStateUpdate(stateUpdate tableserver.StateUpdate) {
 	if stateUpdate.PlayStopped {
+		c.clearAllSeatCards()
 		communityCardsDiv := c.document.Call("getElementById", "community_cards")
 		communityCardsDiv.Set("innerHTML", "")
 		playerHand := c.document.Call("getElementById", "player_hand")
@@ -643,10 +669,64 @@ func (c *Client) handleStateUpdate(stateUpdate tableserver.StateUpdate) {
 	}
 }
 
+func (c *Client) renderSeatCards(seatIndex int, cards []poker.Card) {
+	seat := c.document.Call("getElementById", fmt.Sprintf("seat_%d", seatIndex))
+	if seat.IsNull() || seat.IsUndefined() {
+		return
+	}
+	cardsDiv := seat.Call("querySelector", ".seat-cards")
+	if cardsDiv.IsNull() || cardsDiv.IsUndefined() {
+		return
+	}
+	cardsDiv.Set("textContent", "")
+	for _, card := range cards {
+		cardDiv := c.document.Call("createElement", "div")
+		cardDiv.Set("className", "card mini")
+		if card.Suit() == spade || card.Suit() == club {
+			cardDiv.Get("classList").Call("add", "black")
+		} else {
+			cardDiv.Get("classList").Call("add", "red")
+		}
+		rankDiv := c.document.Call("createElement", "div")
+		rankDiv.Set("textContent", string(strRanks[card.Rank()]))
+		suitDiv := c.document.Call("createElement", "div")
+		suitDiv.Set("className", "suit")
+		suitDiv.Set("textContent", prettySuits[card.Suit()])
+		cardDiv.Call("appendChild", rankDiv)
+		cardDiv.Call("appendChild", suitDiv)
+		cardsDiv.Call("appendChild", cardDiv)
+	}
+}
+
+func (c *Client) renderRevealedHands(revealed map[int][]poker.Card) {
+	for seatIdx, cards := range revealed {
+		if len(cards) > 0 {
+			c.renderSeatCards(seatIdx, cards)
+		}
+	}
+}
+
+func (c *Client) clearAllSeatCards() {
+	for i := 0; i < model.MaxTableSize; i++ {
+		seat := c.document.Call("getElementById", fmt.Sprintf("seat_%d", i))
+		if seat.IsNull() || seat.IsUndefined() {
+			continue
+		}
+		cardsDiv := seat.Call("querySelector", ".seat-cards")
+		if !cardsDiv.IsNull() && !cardsDiv.IsUndefined() {
+			cardsDiv.Set("textContent", "")
+		}
+	}
+}
+
 func (c *Client) removePlayer(s int, showButton bool) {
 	seat := c.document.Call("getElementById", fmt.Sprintf("seat_%d", s))
 	seat.Call("querySelector", ".player_name").Set("textContent", "")
 	seat.Call("querySelector", ".player_funds").Set("textContent", "")
+	cardsDiv := seat.Call("querySelector", ".seat-cards")
+	if !cardsDiv.IsNull() && !cardsDiv.IsUndefined() {
+		cardsDiv.Set("textContent", "")
+	}
 	playerBet := c.document.Call("getElementById", fmt.Sprintf("player_bet_%d", s))
 	playerBet.Set("textContent", "")
 	sitButton := seat.Call("querySelector", ".sit_down_button")

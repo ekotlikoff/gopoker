@@ -185,10 +185,10 @@ func TestSimpleHand(t *testing.T) {
 	c.AssertUpdate(p2, BetUpdateT)
 	c.AssertUpdate(p1, BetUpdateT)
 
-	c.SendAction(p2, model.RoundAction{ActionType: model.Call})
-	if !p1.playerModel.WantToStandUp {
+	if !p1.WantsToStandUp() {
 		t.Error("p1 should want to stand up")
 	}
+	c.SendAction(p2, model.RoundAction{ActionType: model.Call})
 	c.AssertUpdate(p1, RoundUpdateT)
 	c.AssertUpdate(p2, RoundUpdateT)
 	c.AssertUpdate(p1, PotUpdateT)

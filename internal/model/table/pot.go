@@ -72,7 +72,10 @@ func (hand *Hand) getPlayerRanking() [][]*Player {
 	}
 	hand.Players.Do(func(p any) {
 		player := p.(*Player)
-		player.HandRank = poker.Evaluate(append(hand.Board, player.Hole...))
+		cards := make([]poker.Card, 0, len(hand.Board)+len(player.Hole))
+		cards = append(cards, hand.Board...)
+		cards = append(cards, player.Hole...)
+		player.HandRank = poker.Evaluate(cards)
 		pRank = append(pRank, player)
 	})
 	sort.Slice(pRank, func(p1 int, p2 int) bool {

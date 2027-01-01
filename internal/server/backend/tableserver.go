@@ -130,6 +130,8 @@ type (
 		TableAction TableAction
 		// StateUpdate is an update to the table's state
 		StateUpdate StateUpdate
+		// RevealedHands maps seat index to hole cards when players are all-in and betting is done.
+		RevealedHands map[int][]poker.Card `json:",omitempty"`
 	}
 	// Player is a struct representing a client, containing channels for communications
 	// between the client and the the TableServer.
@@ -251,7 +253,11 @@ func NewTableServerWithTime(c clock) *TableServer {
 func (ts *TableServer) GetTables() map[string]*Table {
 	ts.mutex.Lock()
 	defer ts.mutex.Unlock()
-	return ts.tables
+	out := make(map[string]*Table, len(ts.tables))
+	for k, v := range ts.tables {
+		out[k] = v
+	}
+	return out
 }
 
 // SetPlayer sets the player on the TableAction
@@ -386,47 +392,49 @@ func (ts *TableServer) Serve() {
 			)
 		case Stand:
 			ts.mutex.Lock()
-			if a.player.GetTable().IsPlaying() {
+			t := a.player.GetTable()
+			if t == nil {
+				err = errors.New("player is not at a table")
+			} else if t.IsPlaying() {
 				a.player.StandUp()
 			} else {
 				err = a.player.StandNow()
 				if err == nil {
 					a.Seat = a.player.GetSeat()
 					a.PlayerName = a.player.GetName()
-					a.player.GetTable().sendPlayerUpdates(newTableUpdate(a))
+					t.sendPlayerUpdates(newTableUpdate(a))
 				}
 			}
 			ts.mutex.Unlock()
 		case Sit:
 			ts.mutex.Lock()
 			p := a.player
-			var table *Table
-			if table = ts.tables[a.TableName]; table == nil {
-				p.tableResponseChan <- TableActionResponse{
-					fmt.Errorf("no table %q", a.TableName).Error(),
-					a,
+			table := ts.tables[a.TableName]
+			if table == nil {
+				err = fmt.Errorf("no table %q", a.TableName)
+			} else {
+				err = table.table.SitDown(
+					a.player.playerModel, a.Seat,
+				)
+				if err == nil {
+					p.mutex.Lock()
+					p.table = table
+					table.players[p.playerModel.Name] = p
+					a.PlayerName = p.playerModel.Name
+					table.sendPlayerUpdates(newTableUpdate(a))
+					p.mutex.Unlock()
 				}
-				continue
-			}
-			err = table.table.SitDown(
-				a.player.playerModel, a.Seat,
-			)
-			if err == nil {
-				p.mutex.Lock()
-				p.table = table
-				table.players[p.playerModel.Name] = p
-				a.PlayerName = p.playerModel.Name
-				table.sendPlayerUpdates(newTableUpdate(a))
-				p.mutex.Unlock()
 			}
 			ts.mutex.Unlock()
 		case Leave:
 			ts.mutex.Lock()
 			t := a.player.GetTable()
 			err = a.player.Leave()
-			if err == nil {
+			if err == nil && t != nil {
 				t.sendPlayerUpdates(newTableUpdate(a))
+				a.player.mutex.Lock()
 				a.player.table = nil
+				a.player.mutex.Unlock()
 			}
 			ts.mutex.Unlock()
 		case Join:
@@ -445,16 +453,43 @@ func (ts *TableServer) Serve() {
 		case Start:
 			err = ts.start(a)
 		case Pause:
-			// TODO who should be allowed to pause?
-			ts.tables[a.TableName].pauseChan <- a
+			ts.mutex.Lock()
+			table, ok := ts.tables[a.TableName]
+			ts.mutex.Unlock()
+			if !ok {
+				err = fmt.Errorf("table %q not found", a.TableName)
+			} else if table.adminName != a.player.GetName() {
+				err = errors.New("only the admin can pause the table")
+			} else if !table.IsPlaying() {
+				err = errors.New("table is not currently playing")
+			} else {
+				select {
+				case table.pauseChan <- a:
+				case <-time.After(2 * time.Second):
+					err = errors.New("table cannot be paused right now")
+				}
+			}
 		case Unpause:
-			ts.tables[a.TableName].unpauseChan <- a
+			ts.mutex.Lock()
+			table, ok := ts.tables[a.TableName]
+			ts.mutex.Unlock()
+			if !ok {
+				err = fmt.Errorf("table %q not found", a.TableName)
+			} else if table.adminName != a.player.GetName() {
+				err = errors.New("only the admin can unpause the table")
+			} else {
+				select {
+				case table.unpauseChan <- a:
+				case <-time.After(2 * time.Second):
+					err = errors.New("table is not paused")
+				}
+			}
 		case SetChipCount:
 			ts.mutex.Lock()
 			table, ok := ts.tables[a.TableName]
 			if !ok {
 				err = fmt.Errorf("table %s not found", a.TableName)
-			} else if !table.paused {
+			} else if !table.isPaused() {
 				err = fmt.Errorf("cannot set chip count while table is unpaused")
 			} else if table.adminName != a.player.playerModel.Name {
 				err = fmt.Errorf("only the admin can set chip counts")
@@ -477,10 +512,14 @@ func (ts *TableServer) Serve() {
 			}
 			ts.mutex.Unlock()
 		case Refresh:
-			// TODO
-			log.Fatalf("not implemented")
-			a.player.TableUpdateChan <- &PlayerUpdate{
-				Type: FullUpdateT,
+			update, uErr := a.player.NewFullUpdate()
+			if uErr != nil {
+				err = uErr
+			} else {
+				select {
+				case a.player.TableUpdateChan <- update:
+				default:
+				}
 			}
 		}
 		a.player.tableResponseChan <- TableActionResponse{errorToString(err), a}
@@ -553,10 +592,14 @@ func (p *Player) GetTableResponse() TableActionResponse {
 
 // SendRoundAction sends a round action to the server.
 func (p *Player) SendRoundAction(a model.RoundAction) {
-	if p.table.paused {
+	t := p.GetTable()
+	if t == nil || t.isPaused() {
 		return
 	}
-	p.requestChan <- a
+	select {
+	case p.requestChan <- a:
+	case <-time.After(2 * time.Second):
+	}
 }
 
 // GetRoundResponse gets a response from the table.
@@ -596,6 +639,12 @@ func (t *Table) IsPlaying() bool {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
 	return t.playing
+}
+
+func (t *Table) isPaused() bool {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	return t.paused
 }
 
 // Players returns the players at the table
@@ -739,13 +788,14 @@ func (ts *TableServer) start(a TableAction) error {
 	ts.mutex.Lock()
 	table, ok := ts.tables[a.TableName]
 	ts.mutex.Unlock()
-	if table.PlayerCount() < 2 {
-		return fmt.Errorf("insufficient players")
-	}
 	if !ok {
 		return fmt.Errorf("no such table %q", a.TableName)
 	} else if a.player.playerModel.Name != table.adminName {
 		return fmt.Errorf("%s is not the admin, %s is", a.player.playerModel.Name, table.adminName)
+	} else if table.IsPlaying() {
+		return errors.New("table is already playing")
+	} else if table.PlayerCount() < 2 {
+		return fmt.Errorf("insufficient players")
 	}
 	table.sendPlayerUpdates(newTableUpdate(a))
 	go ts.serveTable(table)
@@ -791,7 +841,11 @@ func (ts *TableServer) serveTable(t *Table) error {
 			t.handlePause()
 			t.clock.sleep(t.getTimeBetweenDeals())
 			t.table.Deal()
-			t.sendPlayerUpdates(newDealUpdate(t.getBoard()))
+			var revealed map[int][]poker.Card
+			if t.table.BettingDone() {
+				revealed = t.table.ActivePlayerHands()
+			}
+			t.sendPlayerUpdates(newDealUpdate(t.getBoard(), revealed))
 			t.listenForPlayerActions()
 			if len(t.table.Board()) == 5 {
 				t.table.SetHandDone(true)
@@ -882,10 +936,11 @@ func (t *Table) sendNewHandUpdates(bb int, d string) {
 	wg.Wait()
 }
 
-func newDealUpdate(board []poker.Card) *PlayerUpdate {
+func newDealUpdate(board []poker.Card, revealed map[int][]poker.Card) *PlayerUpdate {
 	return &PlayerUpdate{
-		Type:  DealUpdateT,
-		Board: board,
+		Type:          DealUpdateT,
+		Board:         board,
+		RevealedHands: revealed,
 	}
 }
 
@@ -920,7 +975,7 @@ func (p *Player) NewFullUpdate() (*PlayerUpdate, error) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 	if p.table == nil {
-		return nil, fmt.Errorf("%s is not at a table", p.GetName())
+		return nil, fmt.Errorf("%s is not at a table", p.playerModel.Name)
 	}
 	return &PlayerUpdate{
 		Type:  FullUpdateT,
@@ -946,6 +1001,10 @@ func newBetUpdate(p *Player, timeRemaining time.Duration, timeElapsed time.Durat
 }
 
 func (t *Table) newRoundUpdate(a model.RoundAction, p *model.Player, roundDone, roundEndedWithFold, handDone bool) *PlayerUpdate {
+	var revealed map[int][]poker.Card
+	if roundDone && !roundEndedWithFold && t.table.BettingDone() {
+		revealed = t.table.ActivePlayerHands()
+	}
 	return &PlayerUpdate{
 		Type:               RoundUpdateT,
 		RoundAction:        a,
@@ -957,6 +1016,7 @@ func (t *Table) newRoundUpdate(a model.RoundAction, p *model.Player, roundDone, 
 		RoundDone:          roundDone,
 		RoundEndedWithFold: roundEndedWithFold,
 		HandDone:           handDone,
+		RevealedHands:      revealed,
 	}
 }
 

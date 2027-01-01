@@ -1,8 +1,7 @@
 ## TODO
 
 #### Must have
-1. Show winner's cards (if applicable, not if they win on a fold)
-1. Show cards on all-in
+(None — ready to host!)
 
 #### Nice to have
 1. Support custom player avatars w/ nano banana or similar
@@ -10,6 +9,8 @@
 1. Add ability to configure table when creating
 
 ## Done
+1. Show winner's cards (if applicable, not if they win on a fold)
+1. Show cards on all-in
 1. Admin able to change chip counts during pause
 1. Visualize side pots
 1. Call as final bet in round should be visualized better

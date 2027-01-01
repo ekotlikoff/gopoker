@@ -2,9 +2,11 @@ package model
 
 import (
 	"container/ring"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log"
+	"math/big"
 
 	"github.com/chehsunliu/poker"
 )
@@ -27,20 +29,21 @@ type (
 	Hand struct {
 		// TableConfig defines nuances of play
 		TableConfig TableConfig
-		// Deck of cards
-		Deck poker.Deck
+		// Deck of cards (excluded from JSON serialization so undealt cards are never leaked)
+		Deck  poker.Deck   `json:"-"`
+		cards []poker.Card `json:"-"`
 		// Board shared cards
 		Board []poker.Card
 		// Round is the current round of betting
 		Round *Round
 		// If the round of betting ended with a fold
 		RoundEndedWithFold bool
-		// Players in the hand
-		Players *ring.Ring
+		// Players in the hand (excluded from JSON to avoid *ring.Ring cycle and hole leaks)
+		Players *ring.Ring `json:"-"`
 		// Pot of winnings
 		Pot Pot
 		// FirstToBet bets first
-		FirstToBet *ring.Ring
+		FirstToBet *ring.Ring `json:"-"`
 		// If dealing is still needed but no more betting, e.g. players are all in
 		BettingDone bool
 		// If no more dealing is needed for the hand
@@ -50,7 +53,7 @@ type (
 	// Round is a cycle of betting, there are 4 in a hand: pre-flop, flop, turn, river
 	Round struct {
 		// BetTurn is betting next
-		BetTurn *ring.Ring
+		BetTurn *ring.Ring `json:"-"`
 		// CurrentBet is the amount to call
 		CurrentBet int
 		// If the round of betting is done
@@ -83,8 +86,12 @@ func (t *Table) NewHand() error {
 		}
 	}
 	players, pot := t.playersForHand()
-	if players.Len() < MinPlayersToPlay {
-		return fmt.Errorf("starthand: insufficient players (%d) to create hand", players.Len())
+	if players == nil || players.Len() < MinPlayersToPlay {
+		count := 0
+		if players != nil {
+			count = players.Len()
+		}
+		return fmt.Errorf("starthand: insufficient players (%d) to create hand", count)
 	}
 	t.Hand = &Hand{
 		Deck:        poker.Deck{},
@@ -93,6 +100,26 @@ func (t *Table) NewHand() error {
 		Pot:         pot,
 	}
 	return nil
+}
+
+// ActivePlayerHands returns a copy of hole cards for all players still in the current hand,
+// keyed by seat index. Used when all remaining betting is done (all-in runout).
+func (t *Table) ActivePlayerHands() map[int][]poker.Card {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	if t.Hand == nil || t.Hand.Players == nil {
+		return nil
+	}
+	out := make(map[int][]poker.Card)
+	t.Hand.Players.Do(func(v any) {
+		p := v.(*Player)
+		if len(p.Hole) > 0 {
+			cards := make([]poker.Card, len(p.Hole))
+			copy(cards, p.Hole)
+			out[p.SeatIndex] = cards
+		}
+	})
+	return out
 }
 
 // FinishHand ends a hand and handles standing players up
@@ -120,6 +147,36 @@ func RingToPlayer(ring *ring.Ring) *Player {
 	return ring.Value.(*Player)
 }
 
+func newCryptoShuffledCards() ([]poker.Card, error) {
+	ranks := "23456789TJQKA"
+	suits := "shdc"
+	deck := make([]poker.Card, 0, 52)
+	for i := 0; i < len(ranks); i++ {
+		for j := 0; j < len(suits); j++ {
+			deck = append(deck, poker.NewCard(string([]byte{ranks[i], suits[j]})))
+		}
+	}
+	for i := len(deck) - 1; i > 0; i-- {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
+		if err != nil {
+			return nil, err
+		}
+		j := int(n.Int64())
+		deck[i], deck[j] = deck[j], deck[i]
+	}
+	return deck, nil
+}
+
+func (hand *Hand) drawCards(n int) []poker.Card {
+	if len(hand.cards) >= n {
+		out := make([]poker.Card, n)
+		copy(out, hand.cards[:n])
+		hand.cards = hand.cards[n:]
+		return out
+	}
+	return hand.Deck.Draw(n)
+}
+
 // StartHand start a hand
 func (hand *Hand) StartHand() error {
 	if hand.Players.Len() < MinPlayersToPlay {
@@ -127,7 +184,11 @@ func (hand *Hand) StartHand() error {
 	}
 	hand.HandDone = false
 	log.Println("Dealing next hand, dealer is", hand.Dealer())
-	hand.Deck.Shuffle()
+	cards, err := newCryptoShuffledCards()
+	if err != nil {
+		return fmt.Errorf("starthand: failed to shuffle deck: %w", err)
+	}
+	hand.cards = cards
 	player := hand.Players
 	for i := 0; i < hand.Players.Len(); i++ {
 		hand.dealHole(RingToPlayer(player))
@@ -192,11 +253,17 @@ func (hand *Hand) BigBlindAmount() int {
 }
 
 func (hand *Hand) takeBlinds() {
-	hand.SmallBlind().Funds -= hand.TableConfig.MinBet / 2
-	hand.SmallBlind().BetAmount = hand.TableConfig.MinBet / 2
-	hand.BigBlind().Funds -= hand.TableConfig.MinBet
-	hand.BigBlind().BetAmount = hand.TableConfig.MinBet
-	if (hand.SmallBlind().AllIn() || hand.BigBlind().AllIn()) &&
+	sb := hand.SmallBlind()
+	sbAmt := min(sb.Funds, hand.TableConfig.MinBet/2)
+	sb.Funds -= sbAmt
+	sb.BetAmount = sbAmt
+
+	bb := hand.BigBlind()
+	bbAmt := min(bb.Funds, hand.TableConfig.MinBet)
+	bb.Funds -= bbAmt
+	bb.BetAmount = bbAmt
+
+	if (sb.AllIn() || bb.AllIn()) &&
 		hand.Players.Len() == 2 {
 		hand.Round.RoundDone = true
 		hand.BettingDone = true
@@ -377,7 +444,7 @@ func (hand *Hand) Deal() error {
 	if len(hand.Board) >= 3 {
 		cardsToDraw = 1
 	}
-	hand.Board = append(hand.Board, hand.Deck.Draw(cardsToDraw)...)
+	hand.Board = append(hand.Board, hand.drawCards(cardsToDraw)...)
 	if !hand.BettingDone {
 		hand.Round.RoundDone = false
 		hand.startBets()
@@ -414,7 +481,7 @@ func (hand *Hand) FinishHand() ([]Winner, error) {
 }
 
 func (hand *Hand) dealHole(player *Player) {
-	player.Hole = hand.Deck.Draw(2)
+	player.Hole = hand.drawCards(2)
 }
 
 // String the hand's string
