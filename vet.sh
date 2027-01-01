@@ -35,11 +35,10 @@ go version
 if [[ "$1" = "-install" ]]; then
      # Install the pinned versions as defined in module tools.
     pushd ./test/tools
-    go install \
-      golang.org/x/lint/golint \
-      golang.org/x/tools/cmd/goimports \
-      honnef.co/go/tools/cmd/staticcheck \
-      github.com/client9/misspell/cmd/misspell
+    go install golang.org/x/lint/golint@latest
+    go install golang.org/x/tools/cmd/goimports@latest
+    go install honnef.co/go/tools/cmd/staticcheck@latest
+    go install github.com/client9/misspell/cmd/misspell@latest
     popd
 
     if [[ "${TRAVIS}" = "true" ]]; then
@@ -69,6 +68,6 @@ for MOD_FILE in $(find . -name 'go.mod'); do
 done
 
 SC_OUT="$(mktemp)"
-staticcheck -go 1.18 -checks 'inherit,-ST1015' ./... > "${SC_OUT}" || true
+staticcheck -checks 'inherit,-ST1015' ./... > "${SC_OUT}" || true
 # Error if anything other than deprecation warnings are printed.
 not grep -v "is deprecated:.*SA1019" "${SC_OUT}"

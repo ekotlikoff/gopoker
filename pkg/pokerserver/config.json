@@ -1,0 +1,9 @@
+{
+	"ServiceName": "gopoker",
+	"Environment": "local",
+	"BasePath": "/poker",
+	"GatewayPort": 8005,
+	"WSPort": 8006,
+	"logFile": "",
+	"quiet": false
+}

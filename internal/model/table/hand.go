@@ -2,11 +2,26 @@ package model
 
 import (
 	"container/ring"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log"
+	"math/big"
 
 	"github.com/chehsunliu/poker"
+)
+
+const (
+	// AllIn takes the player all in
+	AllIn = ActionType(iota)
+	// Raise the current bet
+	Raise
+	// Call the current bet
+	Call
+	// Check the current bet
+	Check
+	// Fold your hand
+	Fold
 )
 
 type (
@@ -14,19 +29,22 @@ type (
 	Hand struct {
 		// TableConfig defines nuances of play
 		TableConfig TableConfig
-		// Deck of cards
-		Deck poker.Deck
+		// Deck of cards (excluded from JSON serialization so undealt cards are never leaked)
+		Deck  poker.Deck   `json:"-"`
+		cards []poker.Card `json:"-"`
 		// Board shared cards
 		Board []poker.Card
 		// Round is the current round of betting
 		Round *Round
-		// Players in the hand
-		Players *ring.Ring
+		// If the round of betting ended with a fold
+		RoundEndedWithFold bool
+		// Players in the hand (excluded from JSON to avoid *ring.Ring cycle and hole leaks)
+		Players *ring.Ring `json:"-"`
 		// Pot of winnings
 		Pot Pot
 		// FirstToBet bets first
-		FirstToBet *ring.Ring
-		// If dealing is still needed but no more betting
+		FirstToBet *ring.Ring `json:"-"`
+		// If dealing is still needed but no more betting, e.g. players are all in
 		BettingDone bool
 		// If no more dealing is needed for the hand
 		HandDone bool
@@ -35,93 +53,223 @@ type (
 	// Round is a cycle of betting, there are 4 in a hand: pre-flop, flop, turn, river
 	Round struct {
 		// BetTurn is betting next
-		BetTurn *ring.Ring
+		BetTurn *ring.Ring `json:"-"`
 		// CurrentBet is the amount to call
 		CurrentBet int
 		// If the round of betting is done
 		RoundDone bool
 	}
+
+	// Winner is a winner of a hand including their winnings.
+	Winner struct {
+		Player   Player
+		Winnings int
+	}
+
+	// ActionType an action a player can take during their turn in a round.
+	ActionType int
+
+	// RoundAction is a player's interaction with the table during their turn in a round.
+	RoundAction struct {
+		ActionType ActionType
+		Bet        int
+	}
 )
 
 // NewHand create a hand
-func (table *Table) NewHand() *Hand {
-	if table.Players[table.DealerIndex] == nil {
-		table.incrementDealerIndex()
+func (t *Table) NewHand() error {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	if t.Players[t.DealerIndex] == nil {
+		if err := t.incrementDealerIndex(); err != nil {
+			return err
+		}
 	}
-	players, pot := table.playersForHand()
-	return &Hand{
+	players, pot := t.playersForHand()
+	if players == nil || players.Len() < MinPlayersToPlay {
+		count := 0
+		if players != nil {
+			count = players.Len()
+		}
+		return fmt.Errorf("starthand: insufficient players (%d) to create hand", count)
+	}
+	t.Hand = &Hand{
 		Deck:        poker.Deck{},
-		TableConfig: table.TableConfig,
+		TableConfig: t.TableConfig,
 		Players:     players,
 		Pot:         pot,
 	}
+	return nil
 }
 
-func pRing(ring *ring.Ring) *Player {
+// ActivePlayerHands returns a copy of hole cards for all players still in the current hand,
+// keyed by seat index. Used when all remaining betting is done (all-in runout).
+func (t *Table) ActivePlayerHands() map[int][]poker.Card {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	if t.Hand == nil || t.Hand.Players == nil {
+		return nil
+	}
+	out := make(map[int][]poker.Card)
+	t.Hand.Players.Do(func(v any) {
+		p := v.(*Player)
+		if len(p.Hole) > 0 {
+			cards := make([]poker.Card, len(p.Hole))
+			copy(cards, p.Hole)
+			out[p.SeatIndex] = cards
+		}
+	})
+	return out
+}
+
+// FinishHand ends a hand and handles standing players up
+func (t *Table) FinishHand() ([]Winner, int, error) {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	finalBetterCount := t.Hand.BetterCount()
+	winners, err := t.Hand.FinishHand()
+	if err != nil {
+		return nil, 0, err
+	}
+	// Clear player holes and handle standups
+	t.Hand.Players.Do(func(p any) {
+		player := p.(*Player)
+		player.Hole = []poker.Card{}
+		if player.Funds == 0 {
+			player.StandUp()
+		}
+	})
+	return winners, finalBetterCount, t.incrementDealerIndex()
+}
+
+// RingToPlayer converts from a ring buffer to a player
+func RingToPlayer(ring *ring.Ring) *Player {
 	return ring.Value.(*Player)
 }
 
-func (hand *Hand) validateBlinds() error {
-	lbValid := hand.SmallBlind().Funds >= hand.TableConfig.minBet/2
-	bbValid := hand.BigBlind().Funds >= hand.TableConfig.minBet
-	if !lbValid || !bbValid {
-		errStr := "failed to validate blinds, lbFunds=%d bbFunds=%d minBet=%d"
-		return fmt.Errorf(errStr, hand.SmallBlind().Funds, hand.BigBlind().Funds,
-			hand.TableConfig.minBet)
+func newCryptoShuffledCards() ([]poker.Card, error) {
+	ranks := "23456789TJQKA"
+	suits := "shdc"
+	deck := make([]poker.Card, 0, 52)
+	for i := 0; i < len(ranks); i++ {
+		for j := 0; j < len(suits); j++ {
+			deck = append(deck, poker.NewCard(string([]byte{ranks[i], suits[j]})))
+		}
 	}
-	return nil
+	for i := len(deck) - 1; i > 0; i-- {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
+		if err != nil {
+			return nil, err
+		}
+		j := int(n.Int64())
+		deck[i], deck[j] = deck[j], deck[i]
+	}
+	return deck, nil
+}
+
+func (hand *Hand) drawCards(n int) []poker.Card {
+	if len(hand.cards) >= n {
+		out := make([]poker.Card, n)
+		copy(out, hand.cards[:n])
+		hand.cards = hand.cards[n:]
+		return out
+	}
+	return hand.Deck.Draw(n)
 }
 
 // StartHand start a hand
 func (hand *Hand) StartHand() error {
 	if hand.Players.Len() < MinPlayersToPlay {
-		return errors.New("starthand: insufficient players to start hand")
-	}
-	if err := hand.validateBlinds(); err != nil {
-		return fmt.Errorf("starthand: %w", err)
+		return fmt.Errorf("starthand: insufficient players (%d) to start hand", hand.Players.Len())
 	}
 	hand.HandDone = false
-	hand.Deck.Shuffle()
+	log.Println("Dealing next hand, dealer is", hand.Dealer())
+	cards, err := newCryptoShuffledCards()
+	if err != nil {
+		return fmt.Errorf("starthand: failed to shuffle deck: %w", err)
+	}
+	hand.cards = cards
 	player := hand.Players
 	for i := 0; i < hand.Players.Len(); i++ {
-		pRing(player).Playing = true
-		hand.dealHole(pRing(player))
+		hand.dealHole(RingToPlayer(player))
 		player = player.Next()
 	}
 	hand.startBets()
 	return nil
 }
 
+// Dealer gets current dealer
+func (t *Table) Dealer() *Player {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	return t.Hand.Dealer()
+}
+
+// Board gets the current board
+func (t *Table) Board() []poker.Card {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	return t.Hand.Board
+}
+
+// SetHandDone sets whether the hand is done
+func (t *Table) SetHandDone(d bool) {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	t.Hand.HandDone = d
+}
+
 // Dealer is the dealer of the hand
 func (hand *Hand) Dealer() *Player {
-	return pRing(hand.Players)
+	return RingToPlayer(hand.Players)
 }
 
 // SmallBlind is the small blind of the hand
 func (hand *Hand) SmallBlind() *Player {
-	return pRing(hand.Players.Next())
+	// Small blind is always to the left of the dealer, except during heads-up play.
+	if hand.Players.Len() == 2 {
+		return RingToPlayer(hand.Players)
+	}
+	return RingToPlayer(hand.Players.Next())
+}
+
+// BigBlind is the big blind of the hand
+func (hand *Hand) bigBlindRing() *ring.Ring {
+	// Big blind is always two from the dealer, except during heads-up play.
+	if hand.Players.Len() == 2 {
+		return hand.Players.Next()
+	}
+	return hand.Players.Next().Next()
 }
 
 // BigBlind is the big blind of the hand
 func (hand *Hand) BigBlind() *Player {
-	return pRing(hand.Players.Next().Next())
+	return RingToPlayer(hand.bigBlindRing())
+}
+
+// BigBlindAmount is the amount for this hand's big blind.
+func (hand *Hand) BigBlindAmount() int {
+	return hand.TableConfig.MinBet
 }
 
 func (hand *Hand) takeBlinds() {
-	hand.SmallBlind().Funds -= hand.TableConfig.minBet / 2
-	hand.SmallBlind().BetAmount = hand.TableConfig.minBet / 2
-	hand.BigBlind().Funds -= hand.TableConfig.minBet
-	hand.BigBlind().BetAmount = hand.TableConfig.minBet
-	if hand.SmallBlind().Funds == 0 {
-		hand.SmallBlind().AllIn = true
-	}
-	if hand.BigBlind().Funds == 0 {
-		hand.BigBlind().AllIn = true
-	}
-	if (hand.SmallBlind().AllIn || hand.BigBlind().AllIn) &&
-		hand.Players.Len() == 2 {
-		hand.Round.RoundDone = true
-		hand.BettingDone = true
+	sb := hand.SmallBlind()
+	sbAmt := min(sb.Funds, hand.TableConfig.MinBet/2)
+	sb.Funds -= sbAmt
+	sb.BetAmount = sbAmt
+
+	bb := hand.BigBlind()
+	bbAmt := min(bb.Funds, hand.TableConfig.MinBet)
+	bb.Funds -= bbAmt
+	bb.BetAmount = bbAmt
+
+	if hand.Players.Len() == 2 {
+		if (sb.AllIn() && bb.AllIn()) ||
+			(sb.AllIn() && bb.BetAmount >= sb.BetAmount) ||
+			(bb.AllIn() && sb.BetAmount >= bb.BetAmount) {
+			hand.Round.RoundDone = true
+			hand.BettingDone = true
+		}
 	}
 }
 
@@ -132,37 +280,35 @@ func (hand *Hand) startBets() {
 	}
 	log.Println("board length", len(hand.Board))
 	if len(hand.Board) == 0 {
-		hand.Round.CurrentBet = hand.TableConfig.minBet
+		hand.Round.CurrentBet = hand.TableConfig.MinBet
 		hand.takeBlinds()
-		hand.Round.BetTurn = hand.Players.Next().Next()
+		// Play always starts left of the big blind.
+		hand.Round.BetTurn = hand.bigBlindRing()
 	} else {
 		hand.Round.CurrentBet = 0
 		hand.Round.BetTurn = hand.Players
 	}
 	hand.nextBetter()
-	hand.FirstToBet = hand.Round.BetTurn
 }
 
 func (hand *Hand) playerBet(player *Player, bet int) error {
 	allIn := bet == player.Funds+player.BetAmount
 	raise := bet > hand.Round.CurrentBet
-	if bet-player.BetAmount > player.Funds {
+	if bet < player.BetAmount {
+		return errors.New("insufficient bet")
+	} else if bet-player.BetAmount > player.Funds {
 		return errors.New("insufficient funds")
 	} else if bet < hand.Round.CurrentBet && !allIn {
 		return errors.New("insufficient bet")
 	} else if raise {
-		if bet-hand.Round.CurrentBet < hand.TableConfig.minBet {
+		if !allIn && bet-hand.Round.CurrentBet < hand.TableConfig.MinBet {
 			return errors.New("cannot raise less than the big blind")
 		}
 		hand.Round.CurrentBet = bet
 		hand.FirstToBet = hand.Round.BetTurn
 	}
-	if allIn {
-		player.AllIn = true
-		if hand.BetterCount() < 1 {
-			hand.BettingDone = true
-			log.Println("Player allin ended betting")
-		}
+	if hand.FirstToBet == nil {
+		hand.FirstToBet = hand.Round.BetTurn
 	}
 	player.Funds -= (bet - player.BetAmount)
 	player.BetAmount = bet
@@ -171,30 +317,77 @@ func (hand *Hand) playerBet(player *Player, bet int) error {
 
 // PlayerAction handles a player action
 func (hand *Hand) PlayerAction(
-	player *Player, action RoundAction) error {
-	if pRing(hand.Round.BetTurn) != player || hand.Round.RoundDone {
-		return errors.New("it's not your turn to bet")
+	player *Player, action RoundAction, handlePots bool) error {
+	if hand.Round == nil {
+		return errors.New("playeraction: there is no round")
+	} else if hand.Round.RoundDone {
+		return errors.New("playeraction: the round is done")
+	} else if RingToPlayer(hand.Round.BetTurn) != player || hand.Round.RoundDone {
+		return errors.New("playeraction: it's not your turn to bet")
 	}
 	var err error
-	switch action.actionType {
-	case Call:
-		err = hand.playerBet(player, hand.Round.CurrentBet)
-	case AllIn:
-		if player.Funds != action.bet-player.BetAmount {
-			return fmt.Errorf("playeraction: this is not an all in, funds=%d bet=%d",
-				player.Funds, action.bet)
+	switch action.ActionType {
+	case Check:
+		if player.BetAmount < hand.Round.CurrentBet {
+			return errors.New("cannot check; must call or fold")
 		}
-		err = hand.playerBet(player, action.bet)
+		err = hand.playerBet(player, player.BetAmount)
+	case Call:
+		callBet := min(hand.Round.CurrentBet, player.Funds+player.BetAmount)
+		err = hand.playerBet(player, callBet)
+	case AllIn:
+		action.Bet = player.Funds + player.BetAmount
+		if player.Funds != action.Bet-player.BetAmount {
+			return fmt.Errorf("playeraction: this is not an all in, funds=%d bet=%d",
+				player.Funds, action.Bet)
+		}
+		err = hand.playerBet(player, action.Bet)
 	case Raise:
-		err = hand.playerBet(player, action.bet)
+		err = hand.playerBet(player, action.Bet)
 	case Fold:
 		hand.playerFold()
+	default:
+		return fmt.Errorf("playeraction: invalid action type %d", action.ActionType)
 	}
 	if err != nil {
 		return err
 	}
+	hand.checkForBettingCompletion()
 	hand.nextBetter()
+	if hand.Round.RoundDone && handlePots {
+		hand.createPots()
+	}
 	return nil
+}
+
+func (hand *Hand) checkForBettingCompletion() {
+	if hand.Players.Len() == 1 {
+		// If there is only 1 player left, the hand is done
+		hand.HandDone = true
+		hand.Round.RoundDone = true
+		hand.RoundEndedWithFold = true
+	} else if len(hand.Pot.MainPot.Players) == 1 {
+		// If there is only one player remaining on the main pot, betting is over right now
+		hand.BettingDone = true
+		hand.Round.RoundDone = true
+	} else if hand.BetterCount() == 0 {
+		hand.BettingDone = true
+		hand.Round.RoundDone = true
+	} else if hand.BetterCount() == 1 {
+		// If only 1 non-all-in player remains, betting is done once they have matched CurrentBet.
+		hand.BettingDone = true
+		better := hand.Round.BetTurn
+		for i := 0; i < better.Len(); i++ {
+			p := RingToPlayer(better)
+			if !p.AllIn() {
+				if p.BetAmount >= hand.Round.CurrentBet {
+					hand.Round.RoundDone = true
+				}
+				break
+			}
+			better = better.Next()
+		}
+	}
 }
 
 func (hand *Hand) nextBetter() {
@@ -204,34 +397,31 @@ func (hand *Hand) nextBetter() {
 	}
 	better := hand.Round.BetTurn.Next()
 	for i := 0; i < better.Len(); i++ {
-		player := pRing(better)
-		if hand.FirstToBet != nil && player == pRing(hand.FirstToBet) {
+		player := RingToPlayer(better)
+		if hand.FirstToBet != nil && player == RingToPlayer(hand.FirstToBet) {
 			log.Println("Back to firsttobet, ending the round", player.Name)
 			break
-		} else if !player.AllIn {
-			log.Println("Found better", pRing(better).Name)
+		} else if !player.AllIn() {
+			log.Println("Found better", RingToPlayer(better).Name)
 			hand.Round.BetTurn = better
 			return
 		}
 		better = better.Next()
 	}
+	log.Println("Round done")
 	hand.Round.RoundDone = true
+	if len(hand.Board) == 5 {
+		hand.HandDone = true
+	}
 }
 
 func (hand *Hand) playerFold() {
-	player := pRing(hand.Round.BetTurn)
+	player := RingToPlayer(hand.Round.BetTurn)
 	player.Hole = []poker.Card{}
 	hand.Pot.MainPot.Pot += player.BetAmount
 	player.BetAmount = 0
 	for _, pot := range append(hand.Pot.SidePots, hand.Pot.MainPot) {
-		delete(pot.Players, player)
-	}
-	if hand.Players.Len() < 3 {
-		hand.HandDone = true
-		log.Println("Player fold ended the hand")
-	} else if hand.BetterCount() < 3 {
-		hand.BettingDone = true
-		log.Println("Player fold ended betting")
+		delete(pot.Players, player.Name)
 	}
 	if hand.Round.BetTurn == hand.Players {
 		hand.Players = hand.Players.Prev()
@@ -245,13 +435,27 @@ func (hand *Hand) BetterCount() int {
 	betters := 0
 	better := hand.Round.BetTurn
 	for i := 0; i < better.Len(); i++ {
-		player := pRing(better)
-		if !player.AllIn {
+		player := RingToPlayer(better)
+		if !player.AllIn() {
 			betters++
 		}
 		better = better.Next()
 	}
 	return betters
+}
+
+// HandDone return whether the hand is done
+func (t *Table) HandDone() bool {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	return t.Hand.HandDone
+}
+
+// Deal deals a hand
+func (t *Table) Deal() error {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	return t.Hand.Deal()
 }
 
 // Deal adds shared cards on the board
@@ -265,20 +469,50 @@ func (hand *Hand) Deal() error {
 	if len(hand.Board) >= 3 {
 		cardsToDraw = 1
 	}
-	hand.Board = append(hand.Board, hand.Deck.Draw(cardsToDraw)...)
-	hand.Round.RoundDone = false
-	hand.startBets()
+	hand.Board = append(hand.Board, hand.drawCards(cardsToDraw)...)
+	if !hand.BettingDone {
+		hand.Round.RoundDone = false
+		hand.startBets()
+	} else {
+		hand.Round.RoundDone = true
+		hand.HandDone = len(hand.Board) == 5
+	}
 	return nil
 }
 
+// FinishHand is called when all betting is complete and the pot should be
+// distributed.
+func (hand *Hand) FinishHand() ([]Winner, error) {
+	if hand.Round == nil {
+		return nil, errors.New("finishhand: there is no round")
+	} else if !hand.Round.RoundDone || !hand.HandDone {
+		return nil, errors.New("finishhand: table is currently betting")
+	}
+	log.Println("Distributing pots")
+	playerRanking := hand.getPlayerRanking()
+	winners := hand.distributePots(playerRanking)
+	// If the hand ended with a fold, the player does not show their cards by default.
+	// TODO give player the option to always show their cards.
+	if hand.RoundEndedWithFold {
+		for i := range winners {
+			winners[i].Player.Hole = nil
+			winners[i].Player.HandRank = 0
+		}
+	}
+	// Clear board
+	hand.Board = []poker.Card{}
+	hand.RoundEndedWithFold = false
+	return winners, nil
+}
+
 func (hand *Hand) dealHole(player *Player) {
-	player.Hole = hand.Deck.Draw(2)
+	player.Hole = hand.drawCards(2)
 }
 
 // String the hand's string
 func (hand *Hand) String() string {
 	out := ""
-	if hand.Round.RoundDone {
+	if hand.Round != nil && hand.Round.RoundDone {
 		out += "RoundOver\n"
 	}
 	if len(hand.Board) > 0 {
@@ -294,10 +528,10 @@ func (hand *Hand) String() string {
 				", player_count=" + fmt.Sprint(len(pot.Players)) + "\n"
 		}
 	}
-	hand.Players.Do(func(v interface{}) {
+	hand.Players.Do(func(v any) {
 		p := v.(*Player)
 		out += fmt.Sprint(p)
-		if p == pRing(hand.Round.BetTurn) {
+		if hand.Round != nil && p == RingToPlayer(hand.Round.BetTurn) {
 			out += " (B) "
 		}
 		if p == hand.Dealer() {
@@ -306,4 +540,23 @@ func (hand *Hand) String() string {
 		out += "\n"
 	})
 	return out
+}
+
+func (a ActionType) String() string {
+	switch a {
+	case AllIn:
+		return "AllIn"
+	case Raise:
+		return "Raise"
+	case Call:
+		return "Call"
+	case Fold:
+		return "Fold"
+	default:
+		return "unknown"
+	}
+}
+
+func (ra RoundAction) String() string {
+	return fmt.Sprintf("action: %s, bet: %d\n", ra.ActionType, ra.Bet)
 }

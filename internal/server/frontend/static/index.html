@@ -1,0 +1,578 @@
+<!doctype html>
+<html>
+
+<head>
+    <meta charset="utf-8">
+    <title>GoPoker</title>
+    <style>
+        /* General Styles */
+        body {
+            font-family: sans-serif;
+            background-color: #f0f0f0;
+            color: #333;
+            margin: 0;
+            overflow-y: auto;
+        }
+
+        .hidden {
+            display: none !important;
+        }
+
+        button {
+            cursor: pointer;
+            padding: 8px 12px;
+            border-radius: 4px;
+            border: 1px solid #ccc;
+        }
+
+        input[type="text"] {
+            padding: 8px;
+            border-radius: 4px;
+            border: 1px solid #ccc;
+        }
+
+        /* Lobby View */
+        #lobby_page {
+            max-width: 600px;
+            margin: 30px auto;
+            padding: 20px;
+            background: #fff;
+            border-radius: 8px;
+            box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+        }
+
+        #lobby_page h1 {
+            text-align: center;
+        }
+
+        #lobby_error {
+            color: #c62828;
+            font-size: 13px;
+            margin-top: 8px;
+            min-height: 18px;
+        }
+
+        .lobby-section {
+            margin-top: 20px;
+            padding-top: 20px;
+            border-top: 1px solid #eee;
+        }
+
+        #tables_list ul {
+            list-style: none;
+            padding: 0;
+            margin: 0;
+        }
+
+        #tables_list li {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 8px 0;
+        }
+
+        /* Table View */
+        #table_page {
+            position: relative;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            padding-bottom: 120px;
+            box-sizing: border-box;
+        }
+
+        #table_controls {
+            position: absolute;
+            top: 12px;
+            right: 16px;
+            z-index: 20;
+        }
+
+        #action_log {
+            position: fixed;
+            bottom: 12px;
+            right: 12px;
+            width: 240px;
+            height: 160px;
+            border: 1px solid #ccc;
+            background: rgba(255, 255, 255, 0.95);
+            border-radius: 4px;
+            overflow-y: auto;
+            padding: 8px;
+            font-size: 12px;
+            z-index: 15;
+        }
+
+        /* Poker Table Layout */
+        #poker_table_container {
+            position: relative;
+            width: 700px;
+            height: 450px;
+        }
+
+        .poker-table-visual {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            width: 500px;
+            height: 300px;
+            background-color: #3a8f3a;
+            border: 10px solid #5e4a3a;
+            border-radius: 150px;
+        }
+
+        .table-center {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            text-align: center;
+            color: white;
+        }
+
+        .pot-chips {
+            position: relative;
+            width: 50px;
+            height: 50px;
+            margin: 0 auto;
+        }
+
+        .pot-chips img {
+            position: absolute;
+            bottom: 0;
+            left: 50%;
+            transform: translateX(-50%);
+            width: 50px;
+            height: 50px;
+        }
+
+        #pot {
+            font-size: 18px;
+            font-weight: bold;
+        }
+
+        #community_cards {
+            margin-top: 10px;
+            display: flex;
+            gap: 5px;
+        }
+
+        /* Seats */
+        .seat {
+            position: absolute;
+            text-align: center;
+            z-index: 5;
+        }
+
+        .seat .player_name {
+            font-weight: bold;
+            font-size: 14px;
+            background: rgba(0, 0, 0, 0.5);
+            color: white;
+            padding: 2px 6px;
+            border-radius: 4px;
+        }
+
+        .player-bet {
+            position: absolute;
+            width: 50px;
+            height: 50px;
+        }
+
+        #player_bet_0 { top: 50%; left: 20%; transform: translateY(-50%); }
+        #player_bet_1 { top: 25%; left: 25%; }
+        #player_bet_2 { top: 20%; left: 45%; transform: translateX(-50%); }
+        #player_bet_3 { top: 20%; right: 45%; transform: translateX(50%); }
+        #player_bet_4 { top: 25%; right: 25%; }
+        #player_bet_5 { top: 50%; right: 20%; transform: translateY(-50%); }
+        #player_bet_6 { bottom: 25%; right: 25%; }
+        #player_bet_7 { bottom: 20%; right: 45%; transform: translateX(50%); }
+        #player_bet_8 { bottom: 20%; left: 45%; transform: translateX(-50%); }
+        #player_bet_9 { bottom: 25%; left: 25%; }
+
+        .current-player {
+            border: 2px solid #f0ad4e;
+            border-radius: 10px;
+        }
+
+        .dealer-chip {
+            width: 20px;
+            height: 20px;
+            background-color: #f0ad4e;
+            border-radius: 50%;
+            color: white;
+            text-align: center;
+            line-height: 20px;
+            font-weight: bold;
+            font-size: 12px;
+            position: absolute;
+            top: -10px;
+            right: -10px;
+        }
+
+        .timer-bar {
+            height: 5px;
+            background-color: #abedc3;
+            width: 100%;
+        }
+
+        .seat .sit_down_button {
+            margin-top: 5px;
+        }
+
+        /* Seat Positioning (10 seats) */
+        #seat_0 {
+            top: 50%;
+            left: 0;
+            transform: translateY(-50%);
+        }
+
+        /* Left Middle */
+        #seat_1 {
+            top: 20%;
+            left: 10%;
+        }
+
+        #seat_2 {
+            top: 0;
+            left: 35%;
+            transform: translateX(-50%);
+        }
+
+        #seat_3 {
+            top: 0;
+            right: 35%;
+            transform: translateX(50%);
+        }
+
+        #seat_4 {
+            top: 20%;
+            right: 10%;
+        }
+
+        #seat_5 {
+            top: 50%;
+            right: 0;
+            transform: translateY(-50%);
+        }
+
+        /* Right Middle */
+        #seat_6 {
+            bottom: 20%;
+            right: 10%;
+        }
+
+        #seat_7 {
+            bottom: 0;
+            right: 35%;
+            transform: translateX(50%);
+        }
+
+        #seat_8 {
+            bottom: 0;
+            left: 35%;
+            transform: translateX(-50%);
+        }
+
+        #seat_9 {
+            bottom: 20%;
+            left: 10%;
+        }
+
+        /* Cards */
+        .card {
+            width: 50px;
+            height: 70px;
+            border: 1px solid #333;
+            border-radius: 5px;
+            background-color: white;
+            display: inline-flex;
+            justify-content: center;
+            align-items: center;
+            font-size: 18px;
+            font-weight: bold;
+            color: #333;
+            box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+            transition: all 0.2s ease-in-out;
+        }
+
+        .card .suit {
+            font-size: 24px;
+            line-height: 1;
+        }
+
+        .card.red .suit {
+            color: #d9534f;
+        }
+
+        .card.black .suit {
+            color: #333;
+        }
+
+        .seat-cards {
+            display: flex;
+            gap: 3px;
+            justify-content: center;
+            margin-top: 4px;
+            min-height: 0;
+        }
+
+        .card.mini {
+            width: 28px;
+            height: 40px;
+            font-size: 12px;
+            flex-direction: column;
+            line-height: 1;
+        }
+
+        .card.mini .suit {
+            font-size: 13px;
+        }
+
+        #player_hand {
+            position: fixed;
+            bottom: 12px;
+            left: 20px;
+            display: flex;
+            gap: 10px;
+            z-index: 20;
+        }
+
+        /* Player Controls */
+        #player_controls {
+            position: fixed;
+            bottom: 12px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: rgba(255, 255, 255, 0.96);
+            padding: 10px 14px;
+            border-radius: 8px;
+            box-shadow: 0 2px 12px rgba(0, 0, 0, 0.25);
+            text-align: center;
+            z-index: 25;
+        }
+
+        #player_controls>* {
+            margin: 4px 0;
+        }
+
+        #bet_slider {
+            width: 100%;
+        }
+
+        /* Loading Spinner */
+        .pageloader {
+            display: block;
+            margin: 15% auto;
+            border: 16px solid #f3f3f3;
+            border-top: 16px solid #3498db;
+            border-radius: 50%;
+            width: 120px;
+            height: 120px;
+            animation: spin 2s linear infinite;
+        }
+
+        #load_error {
+            max-width: 480px;
+            margin: 40px auto;
+            padding: 16px;
+            border-radius: 8px;
+            background: #ffebee;
+            color: #b71c1c;
+            border: 1px solid #ef9a9a;
+            text-align: center;
+        }
+
+        @keyframes spin {
+            0% {
+                transform: rotate(0deg);
+            }
+
+            100% {
+                transform: rotate(360deg);
+            }
+        }
+
+        /* Modal Styles */
+        .modal {
+            position: fixed;
+            z-index: 1000;
+            left: 0;
+            top: 0;
+            width: 100%;
+            height: 100%;
+            overflow: auto;
+            background-color: rgba(0,0,0,0.6);
+        }
+
+        .modal-content {
+            background-color: #fefefe;
+            margin: 15% auto;
+            padding: 20px;
+            border: 1px solid #888;
+            width: 80%;
+            max-width: 300px;
+            border-radius: 8px;
+            text-align: center;
+            position: relative;
+        }
+
+        .close-button {
+            position: absolute;
+            top: 10px;
+            right: 15px;
+            color: #aaa;
+            font-size: 28px;
+            font-weight: bold;
+        }
+
+        .close-button:hover,
+        .close-button:focus {
+            color: black;
+            text-decoration: none;
+            cursor: pointer;
+        }
+
+    </style>
+</head>
+
+<body>
+    <script src="wasm_exec.js"></script>
+    <script>
+        if (!WebAssembly.instantiateStreaming) {
+            WebAssembly.instantiateStreaming = async (resp, importObject) => {
+                const source = await (await resp).arrayBuffer();
+                return await WebAssembly.instantiate(source, importObject);
+            };
+        }
+        const go = new Go();
+        WebAssembly.instantiateStreaming(fetch("gopokerclient.wasm"), go.importObject).then((result) => {
+            document.getElementById("loading_page").classList.add("hidden");
+            document.getElementById("lobby_page").classList.remove("hidden");
+            go.run(result.instance);
+        }).catch((err) => {
+            document.getElementById("loading_page").classList.add("hidden");
+            const el = document.getElementById("load_error");
+            el.textContent = "Failed to load GoPoker client: " + (err && err.message ? err.message : String(err));
+            el.classList.remove("hidden");
+        });
+    </script>
+
+    <div id="loading_page" class="pageloader"></div>
+    <div id="load_error" class="hidden"></div>
+
+    <!-- Lobby View -->
+    <div id="lobby_page" class="hidden">
+        <h1>GoPoker Lobby</h1>
+        <div class="lobby-section">
+            <input type="text" id="username_input" placeholder="Enter your username" maxlength="32" />
+            <button id="login_button">Login</button>
+            <div id="lobby_error"></div>
+        </div>
+        <div class="lobby-section">
+            <h2>Create New Table</h2>
+            <input type="text" id="new_table_name_input" placeholder="Enter table name" maxlength="32" />
+            <button id="create_table_button">Create Table</button>
+        </div>
+        <div class="lobby-section">
+            <h2>Available Tables</h2>
+            <div id="tables_list">
+                <ul></ul>
+            </div>
+        </div>
+    </div>
+
+    <!-- Table View -->
+    <div id="table_page" class="hidden">
+        <div id="table_controls">
+            <button id="leave_table_button">Leave Table</button>
+            <button id="stand_button" class="hidden">Stand</button>
+            <button id="start_game_button" class="hidden">Start Game</button>
+            <button id="pause_game_button" class="hidden">Pause Game</button>
+            <button id="unpause_game_button" class="hidden">Unpause Game</button>
+        </div>
+
+        <div id="action_log">
+            <!-- Action messages will be appended here -->
+        </div>
+
+        <div id="poker_table_container">
+            <div class="poker-table-visual"></div>
+            <div class="table-center">
+                <div id="pot"></div>
+                <div id="community_cards">
+                    <!-- Community cards will be added here, e.g. <div class="card">A♠</div> -->
+                </div>
+            </div>
+
+            <!-- 10 Seats -->
+            <div id="seat_0" class="seat"><div class="dealer-chip hidden">D</div><span class="player_name"></span>
+                <div class="player_funds"></div><div class="seat-cards"></div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+            </div>
+            <div id="seat_1" class="seat"><div class="dealer-chip hidden">D</div><span class="player_name"></span>
+                <div class="player_funds"></div><div class="seat-cards"></div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+            </div>
+            <div id="seat_2" class="seat"><div class="dealer-chip hidden">D</div><span class="player_name"></span>
+                <div class="player_funds"></div><div class="seat-cards"></div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+            </div>
+            <div id="seat_3" class="seat"><div class="dealer-chip hidden">D</div><span class="player_name"></span>
+                <div class="player_funds"></div><div class="seat-cards"></div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+            </div>
+            <div id="seat_4" class="seat"><div class="dealer-chip hidden">D</div><span class="player_name"></span>
+                <div class="player_funds"></div><div class="seat-cards"></div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+            </div>
+            <div id="seat_5" class="seat"><div class="dealer-chip hidden">D</div><span class="player_name"></span>
+                <div class="player_funds"></div><div class="seat-cards"></div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+            </div>
+            <div id="seat_6" class="seat"><div class="dealer-chip hidden">D</div><span class="player_name"></span>
+                <div class="player_funds"></div><div class="seat-cards"></div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+            </div>
+            <div id="seat_7" class="seat"><div class="dealer-chip hidden">D</div><span class="player_name"></span>
+                <div class="player_funds"></div><div class="seat-cards"></div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+            </div>
+            <div id="seat_8" class="seat"><div class="dealer-chip hidden">D</div><span class="player_name"></span>
+                <div class="player_funds"></div><div class="seat-cards"></div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+            </div>
+            <div id="seat_9" class="seat"><div class="dealer-chip hidden">D</div><span class="player_name"></span>
+                <div class="player_funds"></div><div class="seat-cards"></div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+            </div>
+
+            <div id="player_bet_0" class="player-bet"></div>
+            <div id="player_bet_1" class="player-bet"></div>
+            <div id="player_bet_2" class="player-bet"></div>
+            <div id="player_bet_3" class="player-bet"></div>
+            <div id="player_bet_4" class="player-bet"></div>
+            <div id="player_bet_5" class="player-bet"></div>
+            <div id="player_bet_6" class="player-bet"></div>
+            <div id="player_bet_7" class="player-bet"></div>
+            <div id="player_bet_8" class="player-bet"></div>
+            <div id="player_bet_9" class="player-bet"></div>
+        </div>
+
+        <div id="player_hand">
+            <!-- Player's hole cards will be added here -->
+        </div>
+
+        <div id="player_controls" class="hidden">
+            <div>Current Bet: <input type="number" id="current_bet_amount" value="0" /></div>
+            <button id="bet_button">Bet</button>
+            <button id="fold_button">Fold</button>
+            <button id="all_in_button">All In</button>
+        </div>
+    </div>
+
+    <div id="chip_count_modal" class="modal hidden">
+        <div class="modal-content">
+            <span class="close-button">&times;</span>
+            <h2>Set Chip Count for <span id="modal_player_name"></span></h2>
+            <input type="number" id="new_chip_count_input" />
+            <button id="set_chip_count_button">Set</button>
+        </div>
+    </div>
+
+</body>
+
+</html>

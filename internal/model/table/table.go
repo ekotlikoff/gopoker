@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"sync"
-	"time"
 
 	// https://jonathanhsiao.com/blog/evaluating-poker-hands-with-bit-math
 	// Poker hands are represented by bit fields, one which represents
@@ -16,20 +15,50 @@ import (
 	"github.com/chehsunliu/poker"
 )
 
+const (
+	// DefaultMinBet default minimum bet controlling big blinds
+	DefaultMinBet = 200
+	// DefaultFunds default funds for a player joining the table
+	DefaultFunds = 100 * DefaultMinBet
+	// MinPlayersToPlay below which the hand cannot start
+	MinPlayersToPlay = 2
+	// MaxTableSize once reached no more players can sit
+	MaxTableSize = 10
+	// MaxStandersSize in conjunction with MaxTableSize defines the maximum number of players at a table.
+	// There can be up to MaxStandersSize + MaxTableSize standers at a table, but once there are a total
+	// of MaxStandersSize + MaxTableSize players at a table no more players may join
+	MaxStandersSize = 10
+)
+
+type (
+	// TableSummary is a summary of a table for listing them in the UI.
+	TableSummary struct {
+		Name         string
+		PlayerCount  int
+		StanderCount int
+		IsPlaying    bool
+	}
+	// SerializableTable is the serializable version of a Table, containing all information a client needs.
+	SerializableTable struct {
+		TableConfig TableConfig
+		Players     [MaxTableSize]*Player
+		DealerIndex int
+		Standers    map[string]*Player
+		Hand        *Hand
+	}
+)
+
 type (
 	// Player a player's state at a Table
 	Player struct {
 		Name          string
 		Standing      bool
 		WantToStandUp bool
-		Playing       bool
-		AllIn         bool
+		SeatIndex     int
 		Hole          []poker.Card
 		Funds         int
 		BetAmount     int
 		HandRank      int32
-		ActionChan    chan RoundAction
-		SignalChan    chan Signal
 		table         *Table
 	}
 
@@ -44,54 +73,31 @@ type (
 		TableConfig TableConfig
 		Players     [MaxTableSize]*Player
 		DealerIndex int
-		playing     bool
-		Standers    [MaxStandersSize]*Player
+		Standers    map[string]*Player
 		Hand        *Hand
-		tableMutex  sync.RWMutex
+		mutex       sync.Mutex
 	}
 
 	// TableConfig define nuances of the game played at a Table
 	TableConfig struct {
-		minBet              int
-		timeToBet           time.Duration
-		secondsBetweenHands time.Duration
-	}
-
-	// ActionType an action a player can take during their turn in a round
-	ActionType int
-
-	// RoundAction how a player (another goroutine) can interact with the table during their turn in a round
-	RoundAction struct {
-		actionType ActionType
-		bet        int
+		MinBet       int
+		DefaultFunds int
 	}
 )
 
-const (
-	// DefaultMinBet default minimum bet controlling big blinds
-	DefaultMinBet = 200
-	// MinPlayersToPlay below which the hand cannot start
-	MinPlayersToPlay = 2
-	// MaxTableSize once reached no more players can sit
-	MaxTableSize = 10
-	// MaxStandersSize once reached no more players can stand TODO what happens when standers is full and someone stands up?
-	MaxStandersSize = 10
-	// AllIn takes the player all in
-	AllIn = ActionType(iota)
-	// Raise the current bet
-	Raise = ActionType(iota)
-	// Call the current bet
-	Call = ActionType(iota)
-	// Fold your hand
-	Fold = ActionType(iota)
-)
+// DefaultConfig creates a default TableConfig.
+func DefaultConfig() TableConfig {
+	return TableConfig{
+		MinBet:       DefaultMinBet,
+		DefaultFunds: DefaultFunds,
+	}
+}
 
 // NewTable create a new table
 func NewTable() *Table {
 	table := NewTableWithConfig(
 		TableConfig{
-			minBet: DefaultMinBet, timeToBet: time.Second * 30,
-			secondsBetweenHands: time.Second * 5,
+			MinBet: DefaultMinBet,
 		},
 	)
 	return table
@@ -99,7 +105,10 @@ func NewTable() *Table {
 
 // NewTableWithConfig create a new table with custom config
 func NewTableWithConfig(tableConfig TableConfig) *Table {
-	table := Table{TableConfig: tableConfig, tableMutex: sync.RWMutex{}}
+	table := Table{
+		TableConfig: tableConfig,
+		Standers:    make(map[string]*Player),
+	}
 	return &table
 }
 
@@ -112,38 +121,30 @@ func NewPlayer(name string) *Player {
 func NewPlayerWithFunds(name string, funds int) *Player {
 	player := Player{
 		Name: name, Funds: funds,
-		ActionChan: make(chan RoundAction), SignalChan: make(chan Signal),
 	}
 	return &player
 }
 
-func (table *Table) validLBlind(player *Player) bool {
-	return player.Funds >= table.TableConfig.minBet/2
-}
-
-func (table *Table) validBBlind(player *Player) bool {
-	return player.Funds >= table.TableConfig.minBet
-}
-
 // Returns ring starting at the dealer
-func (table *Table) playersForHand() (*ring.Ring, Pot) {
-	mainPot := SubPot{make(map[*Player]struct{}), 0}
-	index := (table.DealerIndex + 1) % len(table.Players)
+func (t *Table) playersForHand() (*ring.Ring, Pot) {
+	mainPot := SubPot{make(map[string]struct{}), 0}
+	index := (t.DealerIndex + 1) % len(t.Players)
 	var playersPlaying []*Player
-	for i := 0; i < len(table.Players); i++ {
-		player := table.Players[index]
-		if player != nil {
-			if player.Funds <= 0 ||
-				len(playersPlaying) == 0 && !table.validLBlind(player) ||
-				len(playersPlaying) == 1 && !table.validBBlind(player) {
-				player.Standing = true
-				table.Players[index] = nil
+	for i := 0; i < len(t.Players); i++ {
+		p := t.Players[index]
+		if p != nil {
+			if p.Funds <= 0 {
+				p.Standing = true
+				t.Players[index] = nil
 			} else {
-				playersPlaying = append(playersPlaying, player)
-				mainPot.Players[player] = struct{}{}
+				playersPlaying = append(playersPlaying, p)
+				mainPot.Players[p.Name] = struct{}{}
 			}
 		}
-		index = (index + 1) % len(table.Players)
+		index = (index + 1) % len(t.Players)
+	}
+	if len(playersPlaying) == 0 {
+		return nil, Pot{}
 	}
 	out := ring.New(len(playersPlaying))
 	for _, p := range playersPlaying {
@@ -153,98 +154,299 @@ func (table *Table) playersForHand() (*ring.Ring, Pot) {
 	return out.Prev(), Pot{MainPot: mainPot, SidePots: []SubPot{}}
 }
 
-func (table *Table) incrementDealerIndex() error {
-	for i := 1; i < len(table.Players); i++ {
-		dealerIndex := (i + table.DealerIndex) % len(table.Players)
-		log.Println("index", dealerIndex)
-		player := table.Players[dealerIndex]
-		if player != nil {
-			log.Println("found player", player.Name)
-			table.DealerIndex = dealerIndex
+// SerializableTable generates a SerializableTable copy from the Table.
+func (t *Table) SerializableTable(name string) SerializableTable {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	var playersCopy [MaxTableSize]*Player
+	for i, p := range t.Players {
+		if p != nil {
+			pCopy := *p
+			if pCopy.Name != name {
+				// Obfuscate the player's hand, if it isn't the current player's.
+				pCopy.Hole = nil
+			} else if len(p.Hole) > 0 {
+				pCopy.Hole = append([]poker.Card(nil), p.Hole...)
+			}
+			playersCopy[i] = &pCopy
+		}
+	}
+	standersCopy := make(map[string]*Player)
+	for n, p := range t.Standers {
+		pCopy := *p
+		pCopy.Hole = nil
+		standersCopy[n] = &pCopy
+	}
+	var handCopy *Hand
+	if t.Hand != nil {
+		h := Hand{
+			TableConfig:        t.Hand.TableConfig,
+			Board:              append([]poker.Card(nil), t.Hand.Board...),
+			RoundEndedWithFold: t.Hand.RoundEndedWithFold,
+			Pot:                t.Hand.Pot.Clone(),
+			BettingDone:        t.Hand.BettingDone,
+			HandDone:           t.Hand.HandDone,
+		}
+		if t.Hand.Round != nil {
+			r := *t.Hand.Round
+			r.BetTurn = nil
+			h.Round = &r
+		}
+		handCopy = &h
+	}
+	return SerializableTable{
+		TableConfig: t.TableConfig,
+		Players:     playersCopy,
+		DealerIndex: t.DealerIndex,
+		Standers:    standersCopy,
+		Hand:        handCopy,
+	}
+}
+
+// StartHand starts a hand
+func (t *Table) StartHand() error {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	return t.Hand.StartHand()
+}
+
+func (t *Table) incrementDealerIndex() error {
+	log.Printf("dealer index: %d\n", t.DealerIndex)
+	for i := 1; i <= len(t.Players); i++ {
+		dealerIndex := (i + t.DealerIndex) % len(t.Players)
+		p := t.Players[dealerIndex]
+		if p != nil && dealerIndex != t.DealerIndex {
+			log.Printf("found player: %s, index: %d", p.Name, dealerIndex)
+			t.DealerIndex = dealerIndex
 			return nil
 		}
 	}
 	return errors.New("incrementdealerindex: could not find next dealer")
 }
 
-// SitDown sit down the player at the table and seat TODO this should probably be an async action
-func (table *Table) SitDown(player *Player, seat int) error {
-	table.tableMutex.Lock()
-	defer table.tableMutex.Unlock()
-	if player.Funds < table.TableConfig.minBet {
-		return errors.New("Player has insufficient funds to sit")
-	} else if seat >= MaxTableSize {
-		return errors.New("Seat, " + fmt.Sprint(seat) +
-			" is greater than max table size, " + fmt.Sprint(MaxTableSize))
-	} else if table.Players[seat] == nil {
-		table.Players[seat] = player
-		return nil
-	} else {
-		return errors.New("Seat is occupied, " + fmt.Sprint(seat))
+// Join stand a player at the table
+func (t *Table) Join(p *Player) error {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	if p.table != nil {
+		return fmt.Errorf("player %s is already at a table", p.Name)
 	}
+	if _, ok := t.Standers[p.Name]; ok {
+		return fmt.Errorf("duplicate name: %s", p.Name)
+	}
+	for _, seated := range t.Players {
+		if seated != nil && seated.Name == p.Name {
+			return fmt.Errorf("duplicate name: %s", p.Name)
+		}
+	}
+	if len(t.Players)+len(t.Standers) >= MaxTableSize+MaxStandersSize {
+		return fmt.Errorf("too many players %d", len(t.Players)+len(t.Standers))
+	}
+	t.Standers[p.Name] = p
+	p.table = t
+	p.Standing = true
+	if p.Funds < t.TableConfig.DefaultFunds {
+		p.Funds = t.TableConfig.DefaultFunds
+	}
+	return nil
 }
 
-// StandUp - TODO this should likely be moved to async actions
-func (player *Player) StandUp() {
-	player.WantToStandUp = true
-}
-
-func (table *Table) standUp(player *Player) error {
-	for i, p := range table.Players {
-		if p == player {
-			table.Players[i].Playing = false
-			table.Players[i].Standing = true
-			table.Players[i].WantToStandUp = false
-			table.Players[i] = nil
+// SetPlayerFunds updates a player's chip count safely under the table mutex.
+func (t *Table) SetPlayerFunds(name string, amount int) error {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	for _, p := range t.Players {
+		if p != nil && p.Name == name {
+			p.Funds = amount
 			return nil
 		}
 	}
-	return errors.New("Player is not sitting at this table")
+	if p, ok := t.Standers[name]; ok {
+		p.Funds = amount
+		return nil
+	}
+	return fmt.Errorf("player %s not found", name)
+}
+
+// SitDown seat a player at the table
+func (t *Table) SitDown(p *Player, seat int) error {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	if p.table == t && !p.Standing {
+		return fmt.Errorf("Player already sitting")
+	} else if p.Funds < t.TableConfig.MinBet {
+		return fmt.Errorf("Player has insufficient funds to sit (%d < %d)", p.Funds, t.TableConfig.MinBet)
+	} else if seat < 0 || seat >= MaxTableSize {
+		return errors.New("Seat, " + fmt.Sprint(seat) +
+			" is out of bounds for max table size, " + fmt.Sprint(MaxTableSize))
+	} else if t.Players[seat] == nil {
+		t.Players[seat] = p
+		delete(t.Standers, p.Name)
+		p.table = t
+		p.Standing = false
+		p.SeatIndex = seat
+		return nil
+	}
+	return errors.New("seat is occupied, " + fmt.Sprint(seat))
+}
+
+// Leave removes a stander at the table
+func (t *Table) Leave(p *Player) error {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	if _, ok := t.Standers[p.Name]; ok {
+		delete(t.Standers, p.Name)
+		p.table = nil
+		return nil
+	}
+	return errors.New("player is not standing at this table")
+}
+
+// Leave a player at the next chance
+func (p *Player) Leave() error {
+	if p.GetTable() == nil {
+		return fmt.Errorf("cannot leave, %s is not at a table", p.Name)
+	}
+	return p.GetTable().Leave(p)
+}
+
+// GetPlayers returns the table's players
+func (t *Table) GetPlayers() [MaxTableSize]*Player {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	return t.Players
+}
+
+// HandleStanders stands up players that want to stand
+func (t *Table) HandleStanders() []string {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	var newStanders []string
+	for i, p := range t.Players {
+		if p != nil && p.WantToStandUp {
+			t.Players[i].Standing = true
+			t.Players[i].WantToStandUp = false
+			t.Players[i] = nil
+			t.Standers[p.Name] = p
+			newStanders = append(newStanders, p.Name)
+		}
+	}
+	return newStanders
+}
+
+// StandNow stands the player immediately
+func (p *Player) StandNow() error {
+	if p.GetTable() == nil {
+		return fmt.Errorf("cannot stand, %s is not at a table", p.Name)
+	}
+	p.table.mutex.Lock()
+	defer p.table.mutex.Unlock()
+	if p.Standing || p.SeatIndex < 0 || p.SeatIndex >= MaxTableSize || p.table.Players[p.SeatIndex] != p {
+		return fmt.Errorf("player %s is not sitting at this table", p.Name)
+	}
+	p.Standing = true
+	p.WantToStandUp = false
+	p.table.Players[p.SeatIndex] = nil
+	p.table.Standers[p.Name] = p
+	return nil
+}
+
+// StandUp a player at the next chance
+func (p *Player) StandUp() {
+	p.WantToStandUp = true
+}
+
+// AllIn returns true if the player is all in.
+func (p *Player) AllIn() bool {
+	return p.Funds <= 0
+}
+
+// RoundDone gets whether the round is done
+func (t *Table) RoundDone() bool {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	t.Hand.checkForBettingCompletion()
+	return t.Hand.Round.RoundDone
+}
+
+// SetRoundDone sets whether the round is done
+func (t *Table) SetRoundDone(d bool) {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	t.Hand.Round.RoundDone = d
+}
+
+// BettingDone gets whether betting is done
+func (t *Table) BettingDone() bool {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	return t.Hand.BettingDone
+}
+
+// CurrentBetter gets the current better
+func (t *Table) CurrentBetter() *Player {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	return t.Hand.Round.BetTurn.Value.(*Player)
+}
+
+// HandlePlayerAction handles a player's desired action
+func (t *Table) HandlePlayerAction(p *Player, action RoundAction, handlePot bool) error {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	return t.Hand.PlayerAction(p, action, handlePot)
+}
+
+// FinishRound cleans up the round after betting is done
+func (t *Table) FinishRound() {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	t.Hand.createPots()
 }
 
 // String player's string
-func (player Player) String() string {
+func (p Player) String() string {
 	cards := ""
 	betAmount := ""
-	if player.Playing {
-		if len(player.Hole) > 0 {
-			cards = ", Cards: "
-		}
-		for _, c := range player.Hole {
-			cards += fmt.Sprint(c) + " "
-		}
-		betAmount = fmt.Sprintf(", BetAmount: %d", player.BetAmount)
-	} else {
-		betAmount = ", not playing"
+	if len(p.Hole) > 0 {
+		cards = ", Cards: "
 	}
-	return player.Name + ", Funds: " + fmt.Sprint(player.Funds) + betAmount + cards
+	for _, c := range p.Hole {
+		cards += fmt.Sprint(c) + " "
+	}
+	if p.Standing {
+		betAmount = ", standing"
+	} else {
+		betAmount = fmt.Sprintf(", BetAmount: %d", p.BetAmount)
+	}
+	return fmt.Sprintf("%s, funds: %v%v %s", p.Name, p.Funds, betAmount, cards)
 }
 
 // String table's string
-func (table *Table) String() string {
-	table.tableMutex.RLock()
-	defer table.tableMutex.RUnlock()
-	out := "Table:\n"
-	if len(table.Hand.Board) > 0 {
+func (t *Table) String() string {
+	out := fmt.Sprintf("bettingDone: %v, handDone: %v\n", t.Hand.BettingDone, t.Hand.HandDone)
+	if len(t.Hand.Board) > 0 {
 		out += "Board="
-		for _, c := range table.Hand.Board {
+		for _, c := range t.Hand.Board {
 			out += fmt.Sprint(c) + " "
 		}
 		out += "\n"
 	}
-	for _, pot := range append(table.Hand.Pot.SidePots, table.Hand.Pot.MainPot) {
+	for _, pot := range append(t.Hand.Pot.SidePots, t.Hand.Pot.MainPot) {
 		if pot.Pot != 0 {
 			out += "Pot=" + fmt.Sprint(pot.Pot) +
 				", player_count=" + fmt.Sprint(len(pot.Players)) + "\n"
 		}
 	}
-	for i, p := range table.Players {
+	for i, p := range t.Players {
 		seat := "Seat: " + fmt.Sprint(i) + ", " + fmt.Sprint(p)
 		out += seat
-		if p == pRing(table.Hand.Round.BetTurn) {
-			out += " (B) "
+		if t.Hand.Round != nil {
+			if p == RingToPlayer(t.Hand.Round.BetTurn) {
+				out += " (B) "
+			}
 		}
-		if p == table.Hand.Dealer() {
+		if p == t.Hand.Dealer() {
 			out += " (D) "
 		}
 		out += "\n"
@@ -253,6 +455,6 @@ func (table *Table) String() string {
 }
 
 // GetTable get the player's table
-func (player *Player) GetTable() *Table {
-	return player.table
+func (p *Player) GetTable() *Table {
+	return p.table
 }
