@@ -86,6 +86,7 @@ type (
 	TableConfig struct {
 		MinBet       int
 		DefaultFunds int
+		AllowRebuy   bool
 	}
 )
 
@@ -94,6 +95,7 @@ func DefaultConfig() TableConfig {
 	return TableConfig{
 		MinBet:       DefaultMinBet,
 		DefaultFunds: DefaultFunds,
+		AllowRebuy:   true,
 	}
 }
 
@@ -315,10 +317,20 @@ func (t *Table) UpdateMinBet(minBet int) error {
 	return nil
 }
 
+// SetAllowRebuy enables or disables player rebuys at this table.
+func (t *Table) SetAllowRebuy(allow bool) {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	t.TableConfig.AllowRebuy = allow
+}
+
 // RebuyPlayer tops a player's stack up to DefaultFunds when they are not active in a hand.
 func (t *Table) RebuyPlayer(name string, playing bool) (int, error) {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
+	if !t.TableConfig.AllowRebuy {
+		return 0, errors.New("rebuys are disabled at this table")
+	}
 	var target *Player
 	for _, p := range t.Players {
 		if p != nil && p.Name == name {
@@ -452,6 +464,15 @@ func (p *Player) StandUp() {
 		defer p.table.mutex.Unlock()
 	}
 	p.WantToStandUp = true
+}
+
+// CancelStand clears a pending stand-up request before the next hand starts.
+func (p *Player) CancelStand() {
+	if p.table != nil {
+		p.table.mutex.Lock()
+		defer p.table.mutex.Unlock()
+	}
+	p.WantToStandUp = false
 }
 
 // AllIn returns true if the player is all in.
