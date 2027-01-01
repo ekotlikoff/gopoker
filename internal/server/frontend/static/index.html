@@ -3,6 +3,7 @@
 
 <head>
     <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>GoPoker</title>
     <style>
         /* General Styles */
@@ -12,6 +13,7 @@
             color: #222;
             margin: 0;
             overflow-y: auto;
+            overflow-x: hidden;
         }
 
         .hidden {
@@ -41,6 +43,11 @@
         button:disabled {
             opacity: 0.5;
             cursor: not-allowed;
+        }
+
+        button.compact-btn {
+            padding: 5px 10px;
+            font-size: 12px;
         }
 
         button.primary-btn {
@@ -97,11 +104,12 @@
         /* Lobby View */
         #lobby_page {
             max-width: 640px;
-            margin: 28px auto;
+            margin: 24px auto;
             padding: 24px;
             background: #fff;
             border-radius: 10px;
             box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
+            box-sizing: border-box;
         }
 
         #lobby_page h1 {
@@ -138,6 +146,23 @@
             gap: 8px;
             align-items: center;
             flex-wrap: wrap;
+        }
+
+        .lobby-row input {
+            flex: 1;
+            min-width: 160px;
+        }
+
+        .tables-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            margin-bottom: 8px;
+        }
+
+        .tables-header h2 {
+            margin: 0;
         }
 
         #game_settings_details {
@@ -217,33 +242,43 @@
             margin-top: 2px;
         }
 
-        /* Table View */
+        /* Responsive Table View */
         #table_page {
             position: relative;
             display: flex;
             flex-direction: column;
             align-items: center;
-            justify-content: center;
+            justify-content: space-between;
             min-height: 100vh;
-            padding-top: 48px;
-            padding-bottom: 140px;
+            width: 100%;
             box-sizing: border-box;
         }
 
-        #table_info_bar {
-            position: absolute;
-            top: 12px;
-            left: 16px;
+        #table_top_bar {
+            width: 100%;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 8px;
+            padding: 10px 14px;
+            box-sizing: border-box;
             z-index: 20;
+        }
+
+        #table_info_bar {
             background: rgba(15, 23, 42, 0.85);
             color: #f8fafc;
             padding: 6px 12px;
             border-radius: 6px;
             font-size: 13px;
-            display: flex;
+            font-weight: 600;
+            display: inline-flex;
             align-items: center;
-            gap: 10px;
-            box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
+            gap: 8px;
+            flex-wrap: wrap;
+            box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
+            max-width: 100%;
         }
 
         #table_paused_badge {
@@ -267,38 +302,84 @@
         }
 
         #table_controls {
-            position: absolute;
-            top: 12px;
-            right: 16px;
-            z-index: 20;
             display: flex;
             gap: 6px;
             flex-wrap: wrap;
             justify-content: flex-end;
+            align-items: center;
         }
 
-        #action_log {
+        /* Collapsible Action Log Drawer */
+        #action_log_wrap {
             position: fixed;
             bottom: 12px;
             right: 12px;
             width: 245px;
-            height: 155px;
+            max-width: calc(100vw - 24px);
             border: 1px solid #cbd5e1;
-            background: rgba(255, 255, 255, 0.95);
-            border-radius: 6px;
-            overflow-y: auto;
-            padding: 8px;
-            font-size: 12px;
-            line-height: 1.4;
-            z-index: 15;
-            box-shadow: 0 2px 8px rgba(15, 23, 42, 0.12);
+            background: rgba(255, 255, 255, 0.96);
+            border-radius: 8px;
+            z-index: 40;
+            box-shadow: 0 4px 14px rgba(15, 23, 42, 0.18);
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
         }
 
-        /* Poker Table Layout */
+        #action_log_header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 4px 8px;
+            background: #f1f5f9;
+            border-bottom: 1px solid #e2e8f0;
+            font-size: 11px;
+            font-weight: 700;
+            color: #475569;
+        }
+
+        #close_log_button {
+            background: transparent;
+            border: none;
+            padding: 0 4px;
+            font-size: 16px;
+            line-height: 1;
+            color: #64748b;
+        }
+
+        #action_log {
+            height: 138px;
+            overflow-y: auto;
+            padding: 7px 8px;
+            font-size: 12px;
+            line-height: 1.4;
+        }
+
+        /* Dynamically Scaled Poker Table Stage */
+        #table_stage {
+            flex: 1;
+            width: 100%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 4px 8px;
+            box-sizing: border-box;
+            overflow: hidden;
+            min-height: 200px;
+        }
+
+        #table_scale_box {
+            position: relative;
+            width: 740px;
+            height: 460px;
+            flex-shrink: 0;
+        }
+
         #poker_table_container {
             position: relative;
             width: 740px;
             height: 460px;
+            transform-origin: top left;
         }
 
         .poker-table-visual {
@@ -679,31 +760,43 @@
             box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
         }
 
+        /* Responsive Bottom Dock (Hole Cards + Betting Controls) */
+        #bottom_dock {
+            width: 100%;
+            display: flex;
+            align-items: flex-end;
+            justify-content: center;
+            gap: 14px;
+            padding: 6px 12px 12px;
+            box-sizing: border-box;
+            flex-wrap: wrap;
+            z-index: 25;
+            min-height: 82px;
+        }
+
         #player_hand {
-            position: fixed;
-            bottom: 16px;
-            left: 20px;
             display: flex;
             gap: 8px;
-            z-index: 20;
+            align-items: center;
+            justify-content: center;
+        }
+
+        #player_hand:empty {
+            display: none;
         }
 
         /* Context-Aware Player Betting Controls */
         #player_controls {
-            position: fixed;
-            bottom: 12px;
-            left: 50%;
-            transform: translateX(-50%);
             background: rgba(255, 255, 255, 0.97);
             padding: 10px 14px;
             border-radius: 10px;
-            box-shadow: 0 4px 18px rgba(15, 23, 42, 0.25);
+            box-shadow: 0 4px 18px rgba(15, 23, 42, 0.22);
             border: 1px solid #cbd5e1;
-            z-index: 25;
             display: flex;
             flex-direction: column;
             gap: 8px;
-            min-width: 340px;
+            max-width: calc(100vw - 20px);
+            box-sizing: border-box;
         }
 
         .controls-row {
@@ -719,6 +812,7 @@
             gap: 6px;
             align-items: center;
             justify-content: center;
+            flex-wrap: wrap;
             padding-top: 6px;
             border-top: 1px solid #e2e8f0;
         }
@@ -791,6 +885,7 @@
             text-align: left;
             position: relative;
             box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+            box-sizing: border-box;
         }
 
         .modal-content h2 {
@@ -887,6 +982,67 @@
             text-decoration: none;
             cursor: pointer;
         }
+
+        /* Responsive Mobile / Narrow Viewport Adjustments */
+        @media (max-width: 720px) {
+            #lobby_page {
+                margin: 10px;
+                padding: 16px;
+            }
+
+            .settings-grid {
+                grid-template-columns: 1fr;
+            }
+
+            #table_top_bar {
+                padding: 6px 8px;
+                gap: 6px;
+            }
+
+            #table_info_bar {
+                padding: 4px 9px;
+                font-size: 12px;
+            }
+
+            #table_controls button {
+                padding: 5px 8px;
+                font-size: 12px;
+            }
+
+            #bottom_dock {
+                gap: 8px;
+                padding: 4px 8px 8px;
+                min-height: 64px;
+            }
+
+            #player_hand .card {
+                width: 42px;
+                height: 58px;
+                font-size: 15px;
+            }
+
+            #player_hand .card .suit {
+                font-size: 18px;
+            }
+
+            #player_controls {
+                padding: 8px 10px;
+                gap: 6px;
+            }
+
+            #player_controls button {
+                padding: 6px 9px;
+                font-size: 12px;
+            }
+
+            #bet_slider {
+                width: 105px;
+            }
+
+            #current_bet_amount {
+                width: 68px;
+            }
+        }
     </style>
 </head>
 
@@ -965,7 +1121,10 @@
             </details>
         </div>
         <div class="lobby-section">
-            <h2>Available Tables</h2>
+            <div class="tables-header">
+                <h2>Available Tables</h2>
+                <button id="refresh_tables_button" class="compact-btn">Refresh</button>
+            </div>
             <div id="tables_list">
                 <ul></ul>
             </div>
@@ -974,93 +1133,108 @@
 
     <!-- Table View -->
     <div id="table_page" class="hidden">
-        <div id="table_info_bar">
-            <span id="table_info_text"></span>
-            <span id="my_stack_badge" class="my-stack-pill hidden"></span>
-            <span id="table_paused_badge" class="hidden">PAUSED</span>
+        <div id="table_top_bar">
+            <div id="table_info_bar">
+                <span id="table_info_text"></span>
+                <span id="my_stack_badge" class="my-stack-pill hidden"></span>
+                <span id="table_paused_badge" class="hidden">PAUSED</span>
+            </div>
+
+            <div id="table_controls">
+                <button id="copy_invite_button">Invite</button>
+                <button id="rebuy_button" class="gold-btn hidden">Rebuy</button>
+                <button id="host_controls_button" class="secondary-btn hidden">Host</button>
+                <button id="start_game_button" class="primary-btn hidden">Start Game</button>
+                <button id="pause_game_button" class="hidden">Pause</button>
+                <button id="unpause_game_button" class="primary-btn hidden">Resume</button>
+                <button id="stand_button" class="hidden">Stand</button>
+                <button id="cancel_stand_button" class="gold-btn hidden">Cancel Stand</button>
+                <button id="toggle_log_button">Log</button>
+                <button id="leave_table_button">Leave</button>
+            </div>
         </div>
 
-        <div id="table_controls">
-            <button id="copy_invite_button">Copy Invite Link</button>
-            <button id="rebuy_button" class="gold-btn hidden">Rebuy</button>
-            <button id="host_controls_button" class="secondary-btn hidden">Host Controls</button>
-            <button id="start_game_button" class="primary-btn hidden">Start Game</button>
-            <button id="pause_game_button" class="hidden">Pause Game</button>
-            <button id="unpause_game_button" class="primary-btn hidden">Unpause Game</button>
-            <button id="stand_button" class="hidden">Stand</button>
-            <button id="cancel_stand_button" class="gold-btn hidden">Cancel Stand</button>
-            <button id="leave_table_button">Leave Table</button>
+        <div id="table_stage">
+            <div id="table_scale_box">
+                <div id="poker_table_container">
+                    <div class="poker-table-visual"></div>
+                    <div class="table-center">
+                        <div id="pot"></div>
+                        <div id="community_cards"></div>
+                    </div>
+
+                    <!-- 10 Seats -->
+                    <div id="seat_0" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
+                        <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+                    </div>
+                    <div id="seat_1" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
+                        <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+                    </div>
+                    <div id="seat_2" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
+                        <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+                    </div>
+                    <div id="seat_3" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
+                        <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+                    </div>
+                    <div id="seat_4" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
+                        <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+                    </div>
+                    <div id="seat_5" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
+                        <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+                    </div>
+                    <div id="seat_6" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
+                        <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+                    </div>
+                    <div id="seat_7" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
+                        <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+                    </div>
+                    <div id="seat_8" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
+                        <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+                    </div>
+                    <div id="seat_9" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
+                        <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
+                    </div>
+
+                    <div id="player_bet_0" class="player-bet"></div>
+                    <div id="player_bet_1" class="player-bet"></div>
+                    <div id="player_bet_2" class="player-bet"></div>
+                    <div id="player_bet_3" class="player-bet"></div>
+                    <div id="player_bet_4" class="player-bet"></div>
+                    <div id="player_bet_5" class="player-bet"></div>
+                    <div id="player_bet_6" class="player-bet"></div>
+                    <div id="player_bet_7" class="player-bet"></div>
+                    <div id="player_bet_8" class="player-bet"></div>
+                    <div id="player_bet_9" class="player-bet"></div>
+                </div>
+            </div>
         </div>
 
-        <div id="action_log"></div>
+        <div id="bottom_dock">
+            <div id="player_hand"></div>
 
-        <div id="poker_table_container">
-            <div class="poker-table-visual"></div>
-            <div class="table-center">
-                <div id="pot"></div>
-                <div id="community_cards"></div>
+            <div id="player_controls" class="hidden">
+                <div class="controls-row">
+                    <button id="fold_button" class="danger-btn">Fold</button>
+                    <button id="check_call_button" class="secondary-btn">Check</button>
+                    <button id="bet_button" class="primary-btn">Raise</button>
+                    <button id="all_in_button" class="gold-btn">All In</button>
+                </div>
+                <div id="bet_sizing_row">
+                    <button id="preset_min" class="preset-btn">Min</button>
+                    <button id="preset_half_pot" class="preset-btn">½ Pot</button>
+                    <button id="preset_pot" class="preset-btn">Pot</button>
+                    <input type="range" id="bet_slider" min="0" max="2000" step="1" value="20" />
+                    <input type="number" id="current_bet_amount" value="20" min="0" />
+                </div>
             </div>
-
-            <!-- 10 Seats -->
-            <div id="seat_0" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
-                <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
-            </div>
-            <div id="seat_1" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
-                <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
-            </div>
-            <div id="seat_2" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
-                <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
-            </div>
-            <div id="seat_3" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
-                <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
-            </div>
-            <div id="seat_4" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
-                <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
-            </div>
-            <div id="seat_5" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
-                <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
-            </div>
-            <div id="seat_6" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
-                <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
-            </div>
-            <div id="seat_7" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
-                <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
-            </div>
-            <div id="seat_8" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
-                <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
-            </div>
-            <div id="seat_9" class="seat"><div class="dealer-chip hidden">D</div><div class="seat-nameplate empty"><span class="leader-star hidden" title="Table Leader">★</span><span class="player_name"></span></div>
-                <div class="player_funds"></div><div class="seat-cards"></div><div class="action-badge hidden"></div><div class="standing-badge hidden">Standing next hand</div><div class="timer-bar hidden"></div><button class="sit_down_button">Sit</button>
-            </div>
-
-            <div id="player_bet_0" class="player-bet"></div>
-            <div id="player_bet_1" class="player-bet"></div>
-            <div id="player_bet_2" class="player-bet"></div>
-            <div id="player_bet_3" class="player-bet"></div>
-            <div id="player_bet_4" class="player-bet"></div>
-            <div id="player_bet_5" class="player-bet"></div>
-            <div id="player_bet_6" class="player-bet"></div>
-            <div id="player_bet_7" class="player-bet"></div>
-            <div id="player_bet_8" class="player-bet"></div>
-            <div id="player_bet_9" class="player-bet"></div>
         </div>
 
-        <div id="player_hand"></div>
-
-        <div id="player_controls" class="hidden">
-            <div class="controls-row">
-                <button id="fold_button" class="danger-btn">Fold</button>
-                <button id="check_call_button" class="secondary-btn">Check</button>
-                <button id="bet_button" class="primary-btn">Raise</button>
-                <button id="all_in_button" class="gold-btn">All In</button>
+        <div id="action_log_wrap">
+            <div id="action_log_header">
+                <span>Activity Log</span>
+                <button id="close_log_button" title="Hide Log">&times;</button>
             </div>
-            <div id="bet_sizing_row">
-                <button id="preset_min" class="preset-btn">Min</button>
-                <button id="preset_half_pot" class="preset-btn">½ Pot</button>
-                <button id="preset_pot" class="preset-btn">Pot</button>
-                <input type="range" id="bet_slider" min="0" max="2000" step="1" value="20" />
-                <input type="number" id="current_bet_amount" value="20" min="0" />
-            </div>
+            <div id="action_log"></div>
         </div>
     </div>
 

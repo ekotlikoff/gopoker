@@ -180,28 +180,39 @@ type (
 	}
 	// SerializableTable is a serializable version of the table that contains information clients need.
 	SerializableTable struct {
-		Name        string
-		TableConfig TableConfig
-		AdminName   string
-		Table       model.SerializableTable
-		Playing     bool
-		Paused      bool
+		Name          string
+		TableConfig   TableConfig
+		AdminName     string
+		Table         model.SerializableTable
+		Playing       bool
+		Paused        bool
+		CurrentBetter string               `json:",omitempty"`
+		CurrentSeat   int                  `json:",omitempty"`
+		TimeRemaining time.Duration        `json:",omitempty"`
+		TimeElapsed   time.Duration        `json:",omitempty"`
+		NoTimer       bool                 `json:",omitempty"`
+		RevealedHands map[int][]poker.Card `json:",omitempty"`
 	}
 	// Table is an instance of an ongoing game the TableServer is hosting.
 	Table struct {
-		name         string
-		tableConfig  TableConfig
-		adminName    string
-		hasPassword  bool
-		passwordHash [32]byte
-		mutex        sync.Mutex
-		table        *model.Table
-		clock        clock
-		playing      bool
-		pauseChan    chan TableAction
-		unpauseChan  chan TableAction
-		paused       bool
-		players      map[string]*Player
+		name            string
+		tableConfig     TableConfig
+		adminName       string
+		hasPassword     bool
+		passwordHash    [32]byte
+		mutex           sync.Mutex
+		table           *model.Table
+		clock           clock
+		playing         bool
+		pauseChan       chan TableAction
+		unpauseChan     chan TableAction
+		paused          bool
+		players         map[string]*Player
+		activeBetter    string
+		activeSeat      int
+		activeRemaining time.Duration
+		activeElapsed   time.Duration
+		activeStart     time.Time
 	}
 	// TableServer is the server that orchestrates one or more ongoing Tables.
 	TableServer struct {
@@ -949,18 +960,54 @@ func (t *Table) TableConfig() TableConfig {
 	return t.tableConfig
 }
 
+func (t *Table) setActiveTurn(name string, seat int, remaining, elapsed time.Duration, start time.Time) {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	t.activeBetter = name
+	t.activeSeat = seat
+	t.activeRemaining = remaining
+	t.activeElapsed = elapsed
+	t.activeStart = start
+}
+
+func (t *Table) clearActiveTurn() {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	t.activeBetter = ""
+	t.activeSeat = -1
+	t.activeRemaining = 0
+	t.activeElapsed = 0
+	t.activeStart = time.Time{}
+}
+
 // SerializableTable creates a serializable version of the table state for a player, with only the information that player needs.
 func (t *Table) SerializableTable(p *Player) SerializableTable {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
-	// TODO remove details of other players hands that this player should not know.
+	elapsed := t.activeElapsed
+	if t.activeBetter != "" && !t.paused && !t.activeStart.IsZero() && !t.tableConfig.NoTimer {
+		elapsed += t.clock.now().Sub(t.activeStart)
+		if t.activeRemaining > 0 && elapsed > t.activeRemaining {
+			elapsed = t.activeRemaining
+		}
+	}
+	var revealed map[int][]poker.Card
+	if t.playing && t.table.BettingDone() {
+		revealed = t.table.ActivePlayerHands()
+	}
 	return SerializableTable{
-		Name:        t.name,
-		TableConfig: t.tableConfig,
-		AdminName:   t.adminName,
-		Table:       t.table.SerializableTable(p.playerModel.Name),
-		Playing:     t.playing,
-		Paused:      t.paused,
+		Name:          t.name,
+		TableConfig:   t.tableConfig,
+		AdminName:     t.adminName,
+		Table:         t.table.SerializableTable(p.playerModel.Name),
+		Playing:       t.playing,
+		Paused:        t.paused,
+		CurrentBetter: t.activeBetter,
+		CurrentSeat:   t.activeSeat,
+		TimeRemaining: t.activeRemaining,
+		TimeElapsed:   elapsed,
+		NoTimer:       t.tableConfig.NoTimer,
+		RevealedHands: revealed,
 	}
 }
 
@@ -1435,6 +1482,7 @@ func (p *Player) sendPlayerUpdate(u *PlayerUpdate, c clock, wg *sync.WaitGroup) 
 // Returns the selected player action and the elapsed time (not counting any pause)
 func getPlayerAction(timeRemaining, elapsedTime time.Duration, player *Player, t *Table) (model.RoundAction, time.Duration) {
 	log.Println("Waiting for action from", player.GetName())
+	defer t.clearActiveTurn()
 	action := model.RoundAction{ActionType: model.Fold}
 	noTimer := t.isNoTimer()
 	n := t.clock.now()
@@ -1443,10 +1491,12 @@ func getPlayerAction(timeRemaining, elapsedTime time.Duration, player *Player, t
 		if !noTimer {
 			afterChan = t.clock.after(timeRemaining - elapsedTime)
 		}
+		t.setActiveTurn(player.GetName(), player.GetSeat(), timeRemaining, elapsedTime, n)
 		t.sendPlayerUpdates(newBetUpdate(player, timeRemaining, elapsedTime, t.table.CurrentBet(), noTimer))
 		select {
 		case a := <-t.pauseChan:
 			elapsedTime += t.clock.now().Sub(n)
+			t.setActiveTurn(player.GetName(), player.GetSeat(), timeRemaining, elapsedTime, time.Time{})
 			t.updatePaused(true, a)
 			a = <-t.unpauseChan
 			t.updatePaused(false, a)

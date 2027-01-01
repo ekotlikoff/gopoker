@@ -15,6 +15,10 @@ import (
 
 func newTestGateway(t *testing.T) (*Gateway, *httptest.Server) {
 	t.Helper()
+	cleanupChan := make(chan struct{})
+	setupRateLimiter(cleanupChan)
+	t.Cleanup(func() { close(cleanupChan) })
+
 	ts := tableserver.NewTableServer()
 	go ts.Serve()
 	t.Cleanup(ts.Stop)
@@ -828,5 +832,110 @@ func TestSecondTabSupersedesFirstWithoutSplittingUpdates(t *testing.T) {
 	_ = tab1.Close()
 	_ = tab2.Close()
 	_ = bobWS.Close()
+	srv.Close()
+}
+
+func TestMidTurnTakeoverRestoresTurnAndAllowsAction(t *testing.T) {
+	_, srv := newTestGateway(t)
+
+	aliceCookie := loginTestUser(t, srv, "TurnAlice")
+	bobCookie := loginTestUser(t, srv, "TurnBob")
+
+	createReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/poker/tables",
+		strings.NewReader(`{"name":"MidTurnRoom"}`))
+	createReq.AddCookie(aliceCookie)
+	createResp, err := http.DefaultClient.Do(createReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", createResp.StatusCode)
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/poker/ws?table=MidTurnRoom"
+	dial := func(cookie *http.Cookie) (*websocket.Conn, ServerToPlayer) {
+		hdr := http.Header{}
+		hdr.Add("Cookie", cookie.Name+"="+cookie.Value)
+		hdr.Set("Origin", srv.URL)
+		c, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+		if err != nil {
+			t.Fatalf("WS dial failed: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		var initMsg ServerToPlayer
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if err := c.ReadJSON(&initMsg); err != nil {
+			t.Fatalf("initial FullUpdate read failed: %v", err)
+		}
+		return c, initMsg
+	}
+
+	aliceWS1, _ := dial(aliceCookie)
+	bobWS, _ := dial(bobCookie)
+
+	_ = aliceWS1.WriteJSON(PlayerRequest{Type: TableActionT, TableAction: tableserver.TableAction{TableActionType: tableserver.Sit, Seat: 0}})
+	_ = bobWS.WriteJSON(PlayerRequest{Type: TableActionT, TableAction: tableserver.TableAction{TableActionType: tableserver.Sit, Seat: 1}})
+	time.Sleep(80 * time.Millisecond)
+
+	_ = aliceWS1.WriteJSON(PlayerRequest{Type: TableActionT, TableAction: tableserver.TableAction{TableActionType: tableserver.Start}})
+
+	// Wait for BetUpdateT to know who is acting right now
+	var actingName string
+	var actingCookie *http.Cookie
+	deadline := time.Now().Add(3 * time.Second)
+	for actingName == "" {
+		_ = aliceWS1.SetReadDeadline(deadline)
+		var msg ServerToPlayer
+		if err := aliceWS1.ReadJSON(&msg); err != nil {
+			t.Fatalf("waiting for BetUpdateT: %v", err)
+		}
+		if msg.Type == PlayerUpdateT && msg.PlayerUpdate != nil && msg.PlayerUpdate.Type == tableserver.BetUpdateT {
+			actingName = msg.PlayerUpdate.CurrentBetter
+		}
+	}
+	if actingName == "TurnAlice" {
+		actingCookie = aliceCookie
+	} else {
+		actingCookie = bobCookie
+	}
+
+	// Now open Tab 2 for the CURRENTLY ACTING player mid-turn!
+	tab2, fullUpd := dial(actingCookie)
+	if fullUpd.Type != PlayerUpdateT || fullUpd.PlayerUpdate == nil || fullUpd.PlayerUpdate.Type != tableserver.FullUpdateT {
+		t.Fatalf("expected FullUpdateT on Tab 2, got %+v", fullUpd)
+	}
+	st := fullUpd.PlayerUpdate.Table
+	if st.CurrentBetter != actingName {
+		t.Fatalf("expected FullUpdateT.CurrentBetter=%q, got %q", actingName, st.CurrentBetter)
+	}
+	if st.TimeRemaining <= 0 {
+		t.Fatalf("expected FullUpdateT.TimeRemaining > 0, got %v", st.TimeRemaining)
+	}
+
+	// Verify Tab 2 can act immediately (Call) and receives a clean RoundActionResponse!
+	_ = tab2.WriteJSON(PlayerRequest{
+		Type:        RoundActionT,
+		RoundAction: model.RoundAction{ActionType: model.Call},
+	})
+	gotResp := false
+	deadline2 := time.Now().Add(3 * time.Second)
+	for !gotResp {
+		_ = tab2.SetReadDeadline(deadline2)
+		var msg ServerToPlayer
+		if err := tab2.ReadJSON(&msg); err != nil {
+			t.Fatalf("waiting for RoundActionResponse on Tab 2: %v", err)
+		}
+		if msg.Type == RoundActionResponseT {
+			if msg.RoundActionResponse.Err != "" {
+				t.Fatalf("unexpected RoundActionResponse error on Tab 2: %s", msg.RoundActionResponse.Err)
+			}
+			gotResp = true
+		}
+	}
+
+	_ = aliceWS1.Close()
+	_ = bobWS.Close()
+	_ = tab2.Close()
 	srv.Close()
 }

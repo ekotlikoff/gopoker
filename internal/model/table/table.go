@@ -499,6 +499,9 @@ func (t *Table) SetRoundDone(d bool) {
 func (t *Table) BettingDone() bool {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
+	if t.Hand == nil {
+		return false
+	}
 	return t.Hand.BettingDone
 }
 
