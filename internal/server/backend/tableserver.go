@@ -159,6 +159,8 @@ type (
 		CurrentFunds []int
 		// Pot is the pot(s) in the hand.
 		Pot model.Pot
+		// UncalledReturn reports uncalled excess chips returned to the highest bettor on PotUpdateT.
+		UncalledReturn *model.UncalledReturn `json:",omitempty"`
 		// RoundDone marks whether the round of betting is done or not.
 		RoundDone bool
 		// RoundEndedWithFold marks whether the round of betting ended with a fold or not.
@@ -1729,9 +1731,10 @@ func newDealUpdate(board []poker.Card, revealed map[int][]poker.Card, bettingDon
 
 func (t *Table) newPotUpdate(pot model.Pot) *PlayerUpdate {
 	return &PlayerUpdate{
-		Type:         PotUpdateT,
-		Pot:          pot.Clone(),
-		CurrentFunds: t.currentFunds(),
+		Type:           PotUpdateT,
+		Pot:            pot.Clone(),
+		CurrentFunds:   t.currentFunds(),
+		UncalledReturn: t.table.LastUncalledReturn(),
 	}
 }
 

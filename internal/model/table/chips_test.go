@@ -340,4 +340,80 @@ func TestThreeWaySplitOddChipsDistributedOneEach(t *testing.T) {
 	}
 }
 
+func TestSoleBetterCappedAgainstAllInAndUncalledReturnReported(t *testing.T) {
+	// Scenario A: Short stack ($100) shoves first; deep stack ($1000) is capped at calling $100.
+	t.Run("short_allin_first_caps_deep_stack", func(t *testing.T) {
+		tbl := NewTableWithConfig(TableConfig{MinBet: 20, DefaultFunds: 1000})
+		short := NewPlayerWithFunds("Short", 100)
+		deep := NewPlayerWithFunds("Deep", 1000)
+		_ = tbl.SitDown(short, 0)
+		_ = tbl.SitDown(deep, 1)
+		_ = tbl.NewHand()
+		_ = tbl.StartHand()
+
+		if RingToPlayer(tbl.Hand.Round.BetTurn) == deep {
+			if err := tbl.Hand.PlayerAction(deep, RoundAction{Call, 20}, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tbl.Hand.PlayerAction(short, RoundAction{AllIn, 0}, true); err != nil {
+			t.Fatal(err)
+		}
+		// Even if a client sends AllIn, sole-better capping limits Deep's commitment to $100.
+		if err := tbl.Hand.PlayerAction(deep, RoundAction{AllIn, 0}, true); err != nil {
+			t.Fatal(err)
+		}
+		if deep.Funds != 900 {
+			t.Fatalf("expected Deep to keep $900 behind without over-betting, got %d", deep.Funds)
+		}
+		if got := tbl.LastUncalledReturn(); got != nil {
+			t.Fatalf("expected no uncalled return when capped at call, got %+v", got)
+		}
+		active := tbl.Hand.Pot.ActiveSubPots()
+		if len(active) != 1 || active[0].Pot != 200 {
+			t.Fatalf("expected single $200 pot, got %+v", active)
+		}
+	})
+
+	// Scenario B: Deep stack ($1000) shoves first; short stack ($100) calls all-in -> $900 uncalled return reported.
+	t.Run("deep_shoves_first_reports_uncalled_return", func(t *testing.T) {
+		tbl := NewTableWithConfig(TableConfig{MinBet: 20, DefaultFunds: 1000})
+		deep := NewPlayerWithFunds("Deep", 1000)
+		short := NewPlayerWithFunds("Short", 100)
+		_ = tbl.SitDown(deep, 0)
+		_ = tbl.SitDown(short, 1)
+		_ = tbl.NewHand()
+		_ = tbl.StartHand()
+
+		if RingToPlayer(tbl.Hand.Round.BetTurn) == short {
+			if err := tbl.Hand.PlayerAction(short, RoundAction{Call, 20}, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tbl.Hand.PlayerAction(deep, RoundAction{AllIn, 0}, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := tbl.Hand.PlayerAction(short, RoundAction{AllIn, 0}, true); err != nil {
+			t.Fatal(err)
+		}
+		if deep.Funds != 900 {
+			t.Fatalf("expected Deep to have $900 refunded, got %d", deep.Funds)
+		}
+		uc := tbl.LastUncalledReturn()
+		if uc == nil || uc.PlayerName != "Deep" || uc.SeatIndex != 0 || uc.Amount != 900 {
+			t.Fatalf("expected UncalledReturn{Deep, seat 0, $900}, got %+v", uc)
+		}
+		active := tbl.Hand.Pot.ActiveSubPots()
+		if len(active) != 1 || active[0].Pot != 200 {
+			t.Fatalf("expected single $200 pot, got %+v", active)
+		}
+		// Subsequent street createPots() with no new bets must clear LastUncalledReturn.
+		tbl.Hand.createPots()
+		if got := tbl.LastUncalledReturn(); got != nil {
+			t.Fatalf("expected LastUncalledReturn cleared on subsequent street, got %+v", got)
+		}
+	})
+}
+
+
 

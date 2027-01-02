@@ -18,6 +18,14 @@ type (
 		Players map[string]struct{}
 		Pot     int
 	}
+
+	// UncalledReturn records uncalled excess chips returned to the unique highest
+	// bettor when a betting round ends.
+	UncalledReturn struct {
+		PlayerName string
+		SeatIndex  int
+		Amount     int
+	}
 )
 
 // Clone returns a deep copy of the Pot so callers can serialize it without racing mutations.
@@ -43,6 +51,7 @@ func (p Pot) Clone() Pot {
 }
 
 func (hand *Hand) createPots() {
+	hand.LastUncalledReturn = nil
 	if hand.Round.CurrentBet == 0 && len(hand.Round.DeadBets) == 0 {
 		return
 	}
@@ -57,7 +66,7 @@ func (hand *Hand) createPots() {
 	})
 
 	// Refund any uncalled excess from the unique highest active bettor before slicing pots
-	// so unequal all-ins (e.g. 2k vs 4k) return the uncalled portion immediately instead of
+	// so unequal all-ins (e.g. $100 vs $1000) return the uncalled portion immediately instead of
 	// creating a phantom 1-player side pot.
 	if hand.Players.Len() > 1 && len(playersAscBet) > 0 {
 		secondMax := 0
@@ -74,6 +83,11 @@ func (hand *Hand) createPots() {
 			excess := highest.BetAmount - secondMax
 			highest.Funds += excess
 			highest.BetAmount -= excess
+			hand.LastUncalledReturn = &UncalledReturn{
+				PlayerName: highest.Name,
+				SeatIndex:  highest.SeatIndex,
+				Amount:     excess,
+			}
 		}
 	}
 

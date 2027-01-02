@@ -50,6 +50,8 @@ type (
 		HandDone bool
 		// ActiveSeats lists seat indices currently active (not folded) in the hand.
 		ActiveSeats []int `json:",omitempty"`
+		// LastUncalledReturn records any uncalled excess chips returned on the most recent createPots().
+		LastUncalledReturn *UncalledReturn `json:"-"`
 	}
 
 	// Round is a cycle of betting, there are 4 in a hand: pre-flop, flop, turn, river
@@ -351,6 +353,7 @@ func (hand *Hand) PlayerAction(
 	} else if RingToPlayer(hand.Round.BetTurn) != player || hand.Round.RoundDone {
 		return errors.New("playeraction: it's not your turn to bet")
 	}
+	soleBetter := hand.BetterCount() == 1 && !player.AllIn()
 	var err error
 	switch action.ActionType {
 	case Check:
@@ -362,14 +365,24 @@ func (hand *Hand) PlayerAction(
 		callBet := min(hand.Round.CurrentBet, player.Funds+player.BetAmount)
 		err = hand.playerBet(player, callBet)
 	case AllIn:
-		action.Bet = player.Funds + player.BetAmount
-		if player.Funds != action.Bet-player.BetAmount {
-			return fmt.Errorf("playeraction: this is not an all in, funds=%d bet=%d",
-				player.Funds, action.Bet)
+		if soleBetter && player.Funds+player.BetAmount > hand.Round.CurrentBet {
+			callBet := min(hand.Round.CurrentBet, player.Funds+player.BetAmount)
+			err = hand.playerBet(player, callBet)
+		} else {
+			action.Bet = player.Funds + player.BetAmount
+			if player.Funds != action.Bet-player.BetAmount {
+				return fmt.Errorf("playeraction: this is not an all in, funds=%d bet=%d",
+					player.Funds, action.Bet)
+			}
+			err = hand.playerBet(player, action.Bet)
 		}
-		err = hand.playerBet(player, action.Bet)
 	case Raise:
-		err = hand.playerBet(player, action.Bet)
+		if soleBetter && action.Bet > hand.Round.CurrentBet {
+			callBet := min(hand.Round.CurrentBet, player.Funds+player.BetAmount)
+			err = hand.playerBet(player, callBet)
+		} else {
+			err = hand.playerBet(player, action.Bet)
+		}
 	case Fold:
 		hand.playerFold()
 	default:
@@ -530,8 +543,21 @@ func (hand *Hand) FinishHand() ([]Winner, error) {
 	// Clear board and distributed pot
 	hand.Board = []poker.Card{}
 	hand.Pot = Pot{}
+	hand.LastUncalledReturn = nil
 	hand.RoundEndedWithFold = false
 	return winners, nil
+}
+
+// LastUncalledReturn returns a copy of the most recent uncalled excess bet returned
+// during createPots(), or nil if none occurred on the last street.
+func (t *Table) LastUncalledReturn() *UncalledReturn {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	if t.Hand == nil || t.Hand.LastUncalledReturn == nil {
+		return nil
+	}
+	cp := *t.Hand.LastUncalledReturn
+	return &cp
 }
 
 func (hand *Hand) dealHole(player *Player) {
