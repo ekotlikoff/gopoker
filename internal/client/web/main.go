@@ -99,6 +99,7 @@ type Client struct {
 	sweepingToPot         bool
 	pendingPot            *model.Pot
 	pendingPotFunds       []int
+	pendingUncalled       *model.UncalledReturn
 	tableScale            float64
 	renderedPotAmounts    []int
 	renderedPotTableTotal int
@@ -1032,6 +1033,23 @@ func (c *Client) clearActionBadges(keepFoldAndAllIn bool) {
 	}
 }
 
+func (c *Client) applyUncalledReturnNote(u *model.UncalledReturn) {
+	if u == nil || u.Amount <= 0 {
+		return
+	}
+	c.logAction(fmt.Sprintf("Uncalled bet ($%d) returned to %s.", u.Amount, u.PlayerName))
+	if u.SeatIndex >= 0 && u.SeatIndex < model.MaxTableSize {
+		seatEl := c.document.Call("getElementById", fmt.Sprintf("seat_%d", u.SeatIndex))
+		if !seatEl.IsNull() && !seatEl.IsUndefined() {
+			badge := seatEl.Call("querySelector", ".action-badge")
+			if !badge.IsNull() && !badge.IsUndefined() && badge.Get("classList").Call("contains", "act-allin").Bool() {
+				badge.Set("textContent", "")
+				badge.Set("className", "action-badge hidden")
+			}
+		}
+	}
+}
+
 func (c *Client) setSeatStandingPending(seat int, pending bool) {
 	if seat < 0 || seat >= model.MaxTableSize {
 		return
@@ -1077,6 +1095,7 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 			c.sweepingToPot = false
 			c.pendingPot = nil
 			c.pendingPotFunds = nil
+			c.pendingUncalled = nil
 			for i := 0; i < model.MaxTableSize; i++ {
 				c.fundsRev[i]++
 			}
@@ -1133,6 +1152,10 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 				if len(pu.CurrentFunds) > 0 {
 					c.pendingPotFunds = append([]int(nil), pu.CurrentFunds...)
 				}
+				if pu.UncalledReturn != nil && pu.UncalledReturn.Amount > 0 {
+					uc := *pu.UncalledReturn
+					c.pendingUncalled = &uc
+				}
 			} else if c.hasAnyBetOnFelt() {
 				// Blind-only all-in or round completed without a prior sweep: sweep bets first.
 				c.sweepingToPot = true
@@ -1143,6 +1166,10 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 				c.pendingPot = &cp
 				if len(pu.CurrentFunds) > 0 {
 					c.pendingPotFunds = append([]int(nil), pu.CurrentFunds...)
+				}
+				if pu.UncalledReturn != nil && pu.UncalledReturn.Amount > 0 {
+					uc := *pu.UncalledReturn
+					c.pendingUncalled = &uc
 				}
 				c.flyAllBetsToPot(gen, func() {
 					if c.handGen != gen || c.sweepGen != mySweepGen {
@@ -1159,6 +1186,9 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 					}
 				})
 			} else {
+				if pu.UncalledReturn != nil && pu.UncalledReturn.Amount > 0 {
+					c.applyUncalledReturnNote(pu.UncalledReturn)
+				}
 				if len(pu.CurrentFunds) > 0 {
 					c.renderFunds(pu.CurrentFunds)
 				}
@@ -1236,6 +1266,7 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 					cp := pu.Pot.Clone()
 					c.pendingPot = &cp
 					c.pendingPotFunds = nil
+					c.pendingUncalled = nil
 					gen := c.handGen
 					sweepDelay := 60
 					if betSlideMs > 0 {
@@ -1286,6 +1317,10 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 			c.sweepGen++
 			if c.sweepingToPot {
 				c.sweepingToPot = false
+				if c.pendingUncalled != nil {
+					c.applyUncalledReturnNote(c.pendingUncalled)
+					c.pendingUncalled = nil
+				}
 				if len(c.pendingPotFunds) > 0 {
 					c.renderFunds(c.pendingPotFunds)
 					c.pendingPotFunds = nil
@@ -1311,6 +1346,10 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 			c.sweepGen++
 			if c.sweepingToPot {
 				c.sweepingToPot = false
+				if c.pendingUncalled != nil {
+					c.applyUncalledReturnNote(c.pendingUncalled)
+					c.pendingUncalled = nil
+				}
 				if len(c.pendingPotFunds) > 0 {
 					c.renderFunds(c.pendingPotFunds)
 					c.pendingPotFunds = nil
@@ -1739,8 +1778,26 @@ func (c *Client) configureBetControls() {
 		c.checkCallButton.Set("textContent", fmt.Sprintf("Call $%d", toCall))
 	}
 
+	// Check if any other active player in the hand still has chips to contest a raise.
+	hasOtherBetter := false
+	if len(c.activeSeats) > 1 {
+		for seatIdx, active := range c.activeSeats {
+			if active && seatIdx != mySeat && c.currentFunds[seatIdx] > 0 {
+				hasOtherBetter = true
+				break
+			}
+		}
+	} else {
+		for i, p := range c.table.Table.Players {
+			if p != nil && i != mySeat && c.currentFunds[i] > 0 {
+				hasOtherBetter = true
+				break
+			}
+		}
+	}
+
 	sizingRow := c.document.Call("getElementById", "bet_sizing_row")
-	if myFunds <= toCall {
+	if myFunds <= toCall || !hasOtherBetter {
 		c.betButton.Get("classList").Call("add", "hidden")
 		c.allInButton.Get("classList").Call("add", "hidden")
 		sizingRow.Get("classList").Call("add", "hidden")
@@ -2571,9 +2628,37 @@ func (c *Client) flyBetSeatToPot(seat int) {
 	}
 }
 
+func (c *Client) flySynthClusterTo(amount int, fromCX, fromCY, toCX, toCY float64, zOffset, durationMs int, onDone func()) bool {
+	snaps := c.buildSynthClusterSnaps(amount, fromCX, fromCY)
+	if len(snaps) == 0 {
+		if onDone != nil {
+			onDone()
+		}
+		return false
+	}
+	for i, s := range snaps {
+		toLeft := toCX + s.relX - s.w/2
+		toTop := toCY + s.relY - s.h/2
+		var cb func()
+		if i == len(snaps)-1 {
+			cb = onDone
+		}
+		c.launchFlyingNodeTo(s.cloneEl, s.left, s.top, s.w, s.h, toLeft, toTop, zOffset+s.zIndex, durationMs, true, cb)
+	}
+	return true
+}
+
 func (c *Client) flyAllBetsToPot(gen int, onDone func()) {
 	potEl := c.document.Call("getElementById", "pot")
-	var activeBets []js.Value
+	uncalled := c.pendingUncalled
+	c.pendingUncalled = nil
+
+	type activeBetEntry struct {
+		seat   int
+		betEl  js.Value
+		betAmt int
+	}
+	var activeBets []activeBetEntry
 	for i := 0; i < model.MaxTableSize; i++ {
 		betEl := c.document.Call("getElementById", fmt.Sprintf("player_bet_%d", i))
 		// If an incremental bet slide hadn't merged yet, finalize betEl to the full bet before sweeping.
@@ -2587,12 +2672,25 @@ func (c *Client) flyAllBetsToPot(gen int, onDone func()) {
 			betEl.Get("style").Set("opacity", "1")
 		}
 		if !betEl.IsNull() && !betEl.IsUndefined() && betEl.Get("childElementCount").Int() > 0 {
-			activeBets = append(activeBets, betEl)
+			amt := c.currentBets[i]
+			if amt <= 0 {
+				if attr := betEl.Call("getAttribute", "data-bet-amount"); !attr.IsNull() && !attr.IsUndefined() {
+					amt, _ = strconv.Atoi(attr.String())
+				}
+			}
+			activeBets = append(activeBets, activeBetEntry{seat: i, betEl: betEl, betAmt: amt})
 		}
-		c.betAnimGen[i]++
-		c.currentBets[i] = 0
 	}
+
+	if uncalled != nil && uncalled.Amount > 0 {
+		c.applyUncalledReturnNote(uncalled)
+	}
+
 	if len(activeBets) == 0 {
+		for i := 0; i < model.MaxTableSize; i++ {
+			c.betAnimGen[i]++
+			c.currentBets[i] = 0
+		}
 		if onDone != nil {
 			onDone()
 		}
@@ -2600,8 +2698,26 @@ func (c *Client) flyAllBetsToPot(gen int, onDone func()) {
 	}
 
 	const sweepDur = 260
-	c.playChipSlide(len(activeBets))
-	remaining := len(activeBets)
+	const returnDur = 300
+	potRect := potEl.Call("getBoundingClientRect")
+	potCX := potRect.Get("left").Float() + potRect.Get("width").Float()/2
+	potCY := potRect.Get("top").Float() + potRect.Get("height").Float()/2
+
+	// Count total independent flight groups so onDone runs only once every flight has landed.
+	totalFlights := 0
+	for _, entry := range activeBets {
+		if uncalled != nil && uncalled.Amount > 0 && uncalled.SeatIndex == entry.seat {
+			if entry.betAmt-uncalled.Amount > 0 {
+				totalFlights++
+			}
+			totalFlights++ // uncalled return flight back to seat
+		} else {
+			totalFlights++
+		}
+	}
+
+	c.playChipSlide(totalFlights)
+	remaining := totalFlights
 	called := false
 	finishOne := func() {
 		remaining--
@@ -2612,10 +2728,41 @@ func (c *Client) flyAllBetsToPot(gen int, onDone func()) {
 			}
 		}
 	}
-	for _, betEl := range activeBets {
-		c.flyClusterDirectly(betEl, potEl, sweepDur, false, finishOne)
-		betEl.Set("textContent", "")
-		betEl.Call("removeAttribute", "data-bet-amount")
+
+	// Launch flights while c.currentBets still holds the true table total for buildSynthClusterSnaps.
+	for _, entry := range activeBets {
+		if uncalled != nil && uncalled.Amount > 0 && uncalled.SeatIndex == entry.seat {
+			canvasEl := entry.betEl.Call("querySelector", ".chip-stack-canvas")
+			srcRect := entry.betEl.Call("getBoundingClientRect")
+			if !canvasEl.IsNull() && !canvasEl.IsUndefined() {
+				cr := canvasEl.Call("getBoundingClientRect")
+				if cr.Get("width").Float() > 0 && cr.Get("height").Float() > 0 {
+					srcRect = cr
+				}
+			}
+			srcCX := srcRect.Get("left").Float() + srcRect.Get("width").Float()/2
+			srcCY := srcRect.Get("top").Float() + srcRect.Get("height").Float()/2
+
+			matched := entry.betAmt - uncalled.Amount
+			if matched > 0 {
+				c.flySynthClusterTo(matched, srcCX, srcCY, potCX, potCY, 0, sweepDur, finishOne)
+			}
+			retCX, retCY, ok := c.seatChipPoint(entry.seat, 0.25)
+			if ok {
+				c.flySynthClusterTo(uncalled.Amount, srcCX, srcCY, retCX, retCY, 25, returnDur, finishOne)
+			} else {
+				finishOne()
+			}
+		} else {
+			c.flyClusterDirectly(entry.betEl, potEl, sweepDur, false, finishOne)
+		}
+		entry.betEl.Set("textContent", "")
+		entry.betEl.Call("removeAttribute", "data-bet-amount")
+	}
+
+	for i := 0; i < model.MaxTableSize; i++ {
+		c.betAnimGen[i]++
+		c.currentBets[i] = 0
 	}
 }
 
@@ -2853,6 +3000,7 @@ func (c *Client) handleStateUpdate(stateUpdate tableserver.StateUpdate) {
 		c.sweepingToPot = false
 		c.pendingPot = nil
 		c.pendingPotFunds = nil
+		c.pendingUncalled = nil
 		c.table.Playing = false
 		c.table.Paused = false
 		c.boardCount = 0
@@ -3018,6 +3166,7 @@ func (c *Client) renderFullTable(table tableserver.SerializableTable) {
 	c.sweepingToPot = false
 	c.pendingPot = nil
 	c.pendingPotFunds = nil
+	c.pendingUncalled = nil
 	c.renderedPotAmounts = nil
 	c.renderedPotTableTotal = 0
 	c.sitting = false
