@@ -200,12 +200,14 @@ func TestSimpleHand(t *testing.T) {
 	if update2.TableAction.TableActionType != Stand {
 		t.Errorf("expected stand update, got %v", update2.TableAction.TableActionType)
 	}
+	update2b := c.AssertUpdate(p2, TableUpdateT)
+	if update2b.TableAction.TableActionType != Stand {
+		t.Errorf("expected second stand update, got %v", update2b.TableAction.TableActionType)
+	}
 	update3 := c.AssertUpdate(p2, StateUpdateT)
 	if len(update3.StateUpdate.NowStanding) != 2 {
 		t.Errorf("expected two standers, got %d", len(update3.StateUpdate.NowStanding))
 	}
-	c.AssertUpdate(p2, TableUpdateT)
-	c.AssertUpdate(p2, StateUpdateT)
 	update4 := <-p2.TableUpdateChan
 	if !update4.StateUpdate.PlayStopped {
 		t.Error("expected play to stop after standing")

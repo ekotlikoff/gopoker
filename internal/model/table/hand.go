@@ -58,6 +58,9 @@ type (
 		BetTurn *ring.Ring `json:"-"`
 		// CurrentBet is the amount to call
 		CurrentBet int
+		// DeadBets records street bets from players who folded during this round
+		// so createPots slices them accurately around any all-in caps.
+		DeadBets []int `json:"-"`
 		// If the round of betting is done
 		RoundDone bool
 	}
@@ -397,13 +400,13 @@ func (hand *Hand) checkForBettingCompletion() {
 		hand.BettingDone = true
 		hand.Round.RoundDone = true
 	} else if hand.BetterCount() == 1 {
-		// If only 1 non-all-in player remains, betting is done once they have matched CurrentBet.
-		hand.BettingDone = true
+		// If only 1 non-all-in player remains, betting is done only once they have matched CurrentBet.
 		better := hand.Round.BetTurn
 		for i := 0; i < better.Len(); i++ {
 			p := RingToPlayer(better)
 			if !p.AllIn() {
 				if p.BetAmount >= hand.Round.CurrentBet {
+					hand.BettingDone = true
 					hand.Round.RoundDone = true
 				}
 				break
@@ -441,8 +444,10 @@ func (hand *Hand) nextBetter() {
 func (hand *Hand) playerFold() {
 	player := RingToPlayer(hand.Round.BetTurn)
 	player.Hole = []poker.Card{}
-	hand.Pot.MainPot.Pot += player.BetAmount
-	player.BetAmount = 0
+	if player.BetAmount > 0 {
+		hand.Round.DeadBets = append(hand.Round.DeadBets, player.BetAmount)
+		player.BetAmount = 0
+	}
 	for _, pot := range append(hand.Pot.SidePots, hand.Pot.MainPot) {
 		delete(pot.Players, player.Name)
 	}
@@ -522,8 +527,9 @@ func (hand *Hand) FinishHand() ([]Winner, error) {
 			winners[i].Player.HandRank = 0
 		}
 	}
-	// Clear board
+	// Clear board and distributed pot
 	hand.Board = []poker.Card{}
+	hand.Pot = Pot{}
 	hand.RoundEndedWithFold = false
 	return winners, nil
 }
@@ -573,6 +579,8 @@ func (a ActionType) String() string {
 		return "Raise"
 	case Call:
 		return "Call"
+	case Check:
+		return "Check"
 	case Fold:
 		return "Fold"
 	default:

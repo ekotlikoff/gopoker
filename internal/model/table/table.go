@@ -303,6 +303,9 @@ func (t *Table) SetPlayerFunds(name string, amount int) error {
 			if p.BuyIn < 0 {
 				p.BuyIn = 0
 			}
+			if amount >= t.TableConfig.MinBet {
+				p.WantToStandUp = false
+			}
 			return nil
 		}
 	}
@@ -365,6 +368,7 @@ func (t *Table) RebuyPlayer(name string, playing bool) (int, error) {
 	added := t.TableConfig.DefaultFunds - target.Funds
 	target.Funds = t.TableConfig.DefaultFunds
 	target.BuyIn += added
+	target.WantToStandUp = false
 	return target.Funds, nil
 }
 

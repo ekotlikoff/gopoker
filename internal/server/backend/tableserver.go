@@ -546,10 +546,14 @@ func (ts *TableServer) Serve() {
 			if t == nil {
 				err = errors.New("player is not at a table")
 			} else if t.IsPlaying() {
-				a.player.StandUp()
-				a.Enabled = true
-				a.Seat = a.player.GetSeat()
-				a.PlayerName = a.player.GetName()
+				if a.player.playerModel.Standing {
+					err = errors.New("player is already standing")
+				} else {
+					a.player.StandUp()
+					a.Enabled = true
+					a.Seat = a.player.GetSeat()
+					a.PlayerName = a.player.GetName()
+				}
 			} else {
 				err = a.player.StandNow()
 				if err == nil {
@@ -1119,8 +1123,11 @@ func (t *Table) handleShowCards(p *Player) (int, []poker.Card, error) {
 	name := p.GetName()
 	seat := p.GetSeat()
 
-	// Case 1: Active player during an all-in runout (betting done, hand still dealing out)
-	if t.IsPlaying() && t.table.BettingDone() && !t.table.HandDone() {
+	// Case 1: Active player during an all-in runout (including brief pre-showdown pause after river)
+	t.mutex.Lock()
+	inShowWindow := t.inShowWindow
+	t.mutex.Unlock()
+	if t.IsPlaying() && t.table.BettingDone() && !inShowWindow {
 		allIn := t.table.AllInPlayerHands()
 		if _, alreadyAllIn := allIn[seat]; alreadyAllIn {
 			return -1, nil, errors.New("your cards are already shown")
@@ -1419,7 +1426,7 @@ func (t *Table) getTimeBetweenHands(finalBetterCount int, winners []model.Winner
 			payoutCount++
 		}
 		totalPot += w.Winnings
-		if w.Player.Funds == 0 {
+		if w.Winnings > 0 && w.Player.Funds <= w.Winnings {
 			totalAllInners++
 		}
 	}
@@ -1485,6 +1492,16 @@ func (t *Table) snapshotPlayers() []*Player {
 	return out
 }
 
+func (t *Table) tryStartPlaying() bool {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	if t.playing {
+		return false
+	}
+	t.playing = true
+	return true
+}
+
 func (ts *TableServer) start(a TableAction) error {
 	ts.mutex.Lock()
 	table, ok := ts.tables[a.TableName]
@@ -1493,10 +1510,10 @@ func (ts *TableServer) start(a TableAction) error {
 		return fmt.Errorf("no such table %q", a.TableName)
 	} else if a.player.GetName() != table.getAdminName() {
 		return fmt.Errorf("%s is not the admin, %s is", a.player.GetName(), table.getAdminName())
-	} else if table.IsPlaying() {
-		return errors.New("table is already playing")
 	} else if table.PlayerCount() < 2 {
 		return fmt.Errorf("insufficient players")
+	} else if !table.tryStartPlaying() {
+		return errors.New("table is already playing")
 	}
 	table.sendPlayerUpdates(newTableUpdate(a))
 	go ts.serveTable(table)
@@ -1515,16 +1532,25 @@ func (t *Table) bigBlindAmount() int {
 	return t.table.Hand.BigBlindAmount()
 }
 
-func (ts *TableServer) serveTable(t *Table) error {
-	if t.IsPlaying() {
-		return errors.New("play: table already playing")
+func (ts *TableServer) cleanupEmptyTableIfStopped(t *Table) {
+	ts.mutex.Lock()
+	defer ts.mutex.Unlock()
+	t.mutex.Lock()
+	empty := len(t.players) == 0 && !t.playing
+	t.mutex.Unlock()
+	if empty && ts.tables[t.name] == t {
+		delete(ts.tables, t.name)
 	}
-	t.setPlaying(true)
+}
+
+func (ts *TableServer) serveTable(t *Table) error {
 	t.clearAllTimeouts()
 	t.startBlindClock()
 	defer func() {
+		t.setPlaying(false)
 		t.stopBlindClock()
 		t.clearAllTimeouts()
+		ts.cleanupEmptyTableIfStopped(t)
 	}()
 	for {
 		t.handlePause()
@@ -1595,6 +1621,8 @@ func (ts *TableServer) serveTable(t *Table) error {
 				a := StandTableAction(t.name, p)
 				t.sendPlayerUpdates(newTableUpdate(a))
 			}
+		}
+		if len(standers) > 0 {
 			t.sendPlayerUpdates(newStateUpdate(false, standers))
 		}
 
@@ -1701,8 +1729,9 @@ func newDealUpdate(board []poker.Card, revealed map[int][]poker.Card, bettingDon
 
 func (t *Table) newPotUpdate(pot model.Pot) *PlayerUpdate {
 	return &PlayerUpdate{
-		Type: PotUpdateT,
-		Pot:  pot.Clone(),
+		Type:         PotUpdateT,
+		Pot:          pot.Clone(),
+		CurrentFunds: t.currentFunds(),
 	}
 }
 
