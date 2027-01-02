@@ -92,10 +92,16 @@ type Client struct {
 	noiseBuf           js.Value
 	soundMuted         bool
 	urgentTickPlayed   bool
-	handGen            int
-	betAnimGen         [model.MaxTableSize]int
-	sweepingToPot      bool
-	pendingPot         *model.Pot
+	handGen               int
+	sweepGen              int
+	betAnimGen            [model.MaxTableSize]int
+	fundsRev              [model.MaxTableSize]int
+	sweepingToPot         bool
+	pendingPot            *model.Pot
+	pendingPotFunds       []int
+	tableScale            float64
+	renderedPotAmounts    []int
+	renderedPotTableTotal int
 	betSlider          js.Value
 	betInput           js.Value
 	betTimer           js.Value
@@ -514,6 +520,7 @@ func (c *Client) scaleTableToViewport() {
 		scale = 0.42
 	}
 
+	c.tableScale = scale
 	scaleBox.Get("style").Set("width", fmt.Sprintf("%.1fpx", baseW*scale))
 	scaleBox.Get("style").Set("height", fmt.Sprintf("%.1fpx", baseH*scale))
 	container.Get("style").Set("transform", fmt.Sprintf("scale(%.4f)", scale))
@@ -1066,8 +1073,13 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 			c.renderFullTable(pu.Table)
 		case tableserver.NewHandUpdateT:
 			c.handGen++
+			c.sweepGen++
 			c.sweepingToPot = false
 			c.pendingPot = nil
+			c.pendingPotFunds = nil
+			for i := 0; i < model.MaxTableSize; i++ {
+				c.fundsRev[i]++
+			}
 			c.table.Playing = true
 			c.boardCount = 0
 			c.setShowCardsVisible(false)
@@ -1076,6 +1088,7 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 			c.clearActiveTurn()
 			c.clearWinnerHighlights()
 			c.clearActionBadges(false)
+			c.clearAllBetsDOM()
 			c.document.Call("getElementById", "community_cards").Set("textContent", "")
 			c.document.Call("getElementById", "player_hand").Set("textContent", "")
 			c.renderDealer(pu.Dealer)
@@ -1091,10 +1104,9 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 				c.activeSeats[seatIdx] = true
 				c.renderSeatCardBacks(seatIdx)
 			}
-			c.currentBets = [model.MaxTableSize]int{}
+			c.renderPot(pu.Pot)
 			c.renderFunds(pu.CurrentFunds)
 			c.renderBets(pu.CurrentBets, true)
-			c.renderPot(pu.Pot)
 			c.refreshLeaderUI()
 			c.refreshRebuyButton()
 			c.syncBlindTimer(pu.BlindLevel, pu.NextBlindIncreaseIn)
@@ -1118,7 +1130,38 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 			if c.sweepingToPot {
 				cp := pu.Pot.Clone()
 				c.pendingPot = &cp
+				if len(pu.CurrentFunds) > 0 {
+					c.pendingPotFunds = append([]int(nil), pu.CurrentFunds...)
+				}
+			} else if c.hasAnyBetOnFelt() {
+				// Blind-only all-in or round completed without a prior sweep: sweep bets first.
+				c.sweepingToPot = true
+				c.sweepGen++
+				mySweepGen := c.sweepGen
+				gen := c.handGen
+				cp := pu.Pot.Clone()
+				c.pendingPot = &cp
+				if len(pu.CurrentFunds) > 0 {
+					c.pendingPotFunds = append([]int(nil), pu.CurrentFunds...)
+				}
+				c.flyAllBetsToPot(gen, func() {
+					if c.handGen != gen || c.sweepGen != mySweepGen {
+						return
+					}
+					c.sweepingToPot = false
+					if len(c.pendingPotFunds) > 0 {
+						c.renderFunds(c.pendingPotFunds)
+						c.pendingPotFunds = nil
+					}
+					if c.pendingPot != nil {
+						c.renderPot(*c.pendingPot)
+						c.pendingPot = nil
+					}
+				})
 			} else {
+				if len(pu.CurrentFunds) > 0 {
+					c.renderFunds(pu.CurrentFunds)
+				}
 				c.renderPot(pu.Pot)
 			}
 		case tableserver.TableUpdateT:
@@ -1181,32 +1224,49 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 			}
 
 			c.renderFunds(pu.CurrentFunds)
-			if pu.RoundDone && !pu.HandDone && action.ActionType != model.Fold {
-				betSlideMs := c.renderBets(pu.CurrentBets, true)
-				c.sweepingToPot = true
-				cp := pu.Pot.Clone()
-				c.pendingPot = &cp
-				gen := c.handGen
-				sweepDelay := betSlideMs + 80
-				var sweepFn js.Func
-				sweepFn = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
-					sweepFn.Release()
-					if c.handGen != gen {
-						return nil
+			if pu.RoundDone {
+				betSlideMs := 0
+				if action.ActionType != model.Fold {
+					betSlideMs = c.renderBets(pu.CurrentBets, true)
+				}
+				if betSlideMs > 0 || c.hasAnyBetOnFelt() {
+					c.sweepingToPot = true
+					c.sweepGen++
+					mySweepGen := c.sweepGen
+					cp := pu.Pot.Clone()
+					c.pendingPot = &cp
+					c.pendingPotFunds = nil
+					gen := c.handGen
+					sweepDelay := 60
+					if betSlideMs > 0 {
+						sweepDelay = betSlideMs + 80
 					}
-					c.flyAllBetsToPot(gen, func() {
-						if c.handGen != gen {
-							return
+					var sweepFn js.Func
+					sweepFn = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+						sweepFn.Release()
+						if c.handGen != gen || c.sweepGen != mySweepGen {
+							return nil
 						}
-						c.sweepingToPot = false
-						if c.pendingPot != nil {
-							c.renderPot(*c.pendingPot)
-							c.pendingPot = nil
-						}
+						c.flyAllBetsToPot(gen, func() {
+							if c.handGen != gen || c.sweepGen != mySweepGen {
+								return
+							}
+							c.sweepingToPot = false
+							if len(c.pendingPotFunds) > 0 {
+								c.renderFunds(c.pendingPotFunds)
+								c.pendingPotFunds = nil
+							}
+							if c.pendingPot != nil {
+								c.renderPot(*c.pendingPot)
+								c.pendingPot = nil
+							}
+						})
+						return nil
 					})
-					return nil
-				})
-				js.Global().Call("setTimeout", sweepFn, sweepDelay)
+					js.Global().Call("setTimeout", sweepFn, sweepDelay)
+				} else if !c.sweepingToPot {
+					c.renderPot(pu.Pot)
+				}
 			} else if action.ActionType != model.Fold {
 				c.renderBets(pu.CurrentBets, true)
 				if !c.sweepingToPot {
@@ -1223,13 +1283,20 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 			}
 			c.refreshRebuyButton()
 		case tableserver.DealUpdateT:
-			if c.sweepingToPot && c.pendingPot != nil {
+			c.sweepGen++
+			if c.sweepingToPot {
 				c.sweepingToPot = false
-				c.renderPot(*c.pendingPot)
-				c.pendingPot = nil
+				if len(c.pendingPotFunds) > 0 {
+					c.renderFunds(c.pendingPotFunds)
+					c.pendingPotFunds = nil
+				}
+				if c.pendingPot != nil {
+					c.renderPot(*c.pendingPot)
+					c.pendingPot = nil
+				}
 			}
 			c.currentBet = 0
-			c.currentBets = [model.MaxTableSize]int{}
+			c.clearAllBetsDOM()
 			c.clearActionBadges(true)
 			c.renderCommunityCards(pu.Board)
 			c.playCardDeal()
@@ -1241,10 +1308,17 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 			}
 		case tableserver.HandOverUpdateT:
 			c.clearActiveTurn()
-			if c.sweepingToPot && c.pendingPot != nil {
+			c.sweepGen++
+			if c.sweepingToPot {
 				c.sweepingToPot = false
-				c.renderPot(*c.pendingPot)
-				c.pendingPot = nil
+				if len(c.pendingPotFunds) > 0 {
+					c.renderFunds(c.pendingPotFunds)
+					c.pendingPotFunds = nil
+				}
+				if c.pendingPot != nil {
+					c.renderPot(*c.pendingPot)
+					c.pendingPot = nil
+				}
 			}
 			wasActive := c.sitting && c.player != nil && c.activeSeats[c.player.SeatIndex]
 			c.activeSeats = make(map[int]bool)
@@ -1272,6 +1346,7 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 				delayMs = 450
 			}
 			gen := c.handGen
+			startFundsRev := c.fundsRev
 			winnersCopy := append([]model.Winner(nil), pu.Winners...)
 			fundsCopy := append([]int(nil), pu.CurrentFunds...)
 			var startAnim js.Func
@@ -1280,7 +1355,7 @@ func (c *Client) onMessage(this js.Value, args []js.Value) interface{} {
 				if c.handGen != gen {
 					return nil
 				}
-				c.animateHandWinners(winnersCopy, fundsCopy, gen)
+				c.animateHandWinners(winnersCopy, fundsCopy, startFundsRev, gen)
 				return nil
 			})
 			js.Global().Call("setTimeout", startAnim, delayMs)
@@ -1395,10 +1470,21 @@ func (c *Client) updateSingleSeatFundsDisplay(seatIndex, funds int) {
 	c.refreshMyStackBadge()
 }
 
-func (c *Client) animateHandWinners(winners []model.Winner, currentFunds []int, gen int) {
+func (c *Client) animateHandWinners(winners []model.Winner, currentFunds []int, startFundsRev [model.MaxTableSize]int, gen int) {
+	syncUnchangedFunds := func() {
+		for i, f := range currentFunds {
+			if i >= model.MaxTableSize {
+				break
+			}
+			if c.fundsRev[i] == startFundsRev[i] {
+				c.updateSingleSeatFundsDisplay(i, f)
+			}
+		}
+	}
+
 	payouts := model.OrderPayouts(winners)
 	if len(payouts) == 0 {
-		c.renderFunds(currentFunds)
+		syncUnchangedFunds()
 		c.refreshRebuyButton()
 		return
 	}
@@ -1441,7 +1527,9 @@ func (c *Client) animateHandWinners(winners []model.Winner, currentFunds []int, 
 		if idx >= len(payouts) {
 			potDiv.Set("textContent", "")
 			c.potTotal = 0
-			c.renderFunds(currentFunds)
+			c.renderedPotAmounts = nil
+			c.renderedPotTableTotal = 0
+			syncUnchangedFunds()
 			c.refreshRebuyButton()
 			return
 		}
@@ -1462,7 +1550,13 @@ func (c *Client) animateHandWinners(winners []model.Winner, currentFunds []int, 
 			if c.handGen != gen {
 				return
 			}
-			c.updateSingleSeatFundsDisplay(w.Player.SeatIndex, c.currentFunds[w.Player.SeatIndex]+w.Winnings)
+			c.potTotal -= w.Winnings
+			if c.potTotal < 0 {
+				c.potTotal = 0
+			}
+			if c.fundsRev[w.Player.SeatIndex] == startFundsRev[w.Player.SeatIndex] {
+				c.updateSingleSeatFundsDisplay(w.Player.SeatIndex, c.currentFunds[w.Player.SeatIndex]+w.Winnings)
+			}
 			c.spawnWinFloatBadge(w.Player.SeatIndex, w.Winnings)
 			if c.player != nil && w.Player.Name == c.player.Name {
 				c.playWinChime()
@@ -1746,16 +1840,63 @@ func (c *Client) removeDealerChip() {
 	}
 }
 
+func (c *Client) hasAnyBetOnFelt() bool {
+	for i := 0; i < model.MaxTableSize; i++ {
+		if c.currentBets[i] > 0 {
+			return true
+		}
+		betEl := c.document.Call("getElementById", fmt.Sprintf("player_bet_%d", i))
+		if !betEl.IsNull() && !betEl.IsUndefined() && betEl.Get("childElementCount").Int() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) clearAllBetsDOM() {
+	for i := 0; i < model.MaxTableSize; i++ {
+		c.betAnimGen[i]++
+		c.currentBets[i] = 0
+		betDiv := c.document.Call("getElementById", fmt.Sprintf("player_bet_%d", i))
+		if !betDiv.IsNull() && !betDiv.IsUndefined() {
+			betDiv.Set("textContent", "")
+			betDiv.Call("removeAttribute", "data-bet-amount")
+			betDiv.Get("style").Set("opacity", "1")
+		}
+	}
+}
+
+func (c *Client) hideAllBetTimers() {
+	c.clearBetTimerLoop()
+	for i := 0; i < model.MaxTableSize; i++ {
+		seat := c.document.Call("getElementById", fmt.Sprintf("seat_%d", i))
+		if seat.IsNull() || seat.IsUndefined() {
+			continue
+		}
+		tb := seat.Call("querySelector", ".timer-bar")
+		if !tb.IsNull() && !tb.IsUndefined() {
+			tb.Get("classList").Call("add", "hidden")
+		}
+	}
+}
+
 func (c *Client) renderBets(currentBets []int, animateIncrease bool) int {
 	maxSlideMs := 0
 	gen := c.handGen
+	prevBets := c.currentBets
+	// Pass 1: update all currentBets up front so tableTotalChips() sees the full table
+	// total before any individual seat's chip cluster is planned.
 	for i := 0; i < model.MaxTableSize; i++ {
-		bet := 0
 		if i < len(currentBets) {
-			bet = currentBets[i]
+			c.currentBets[i] = currentBets[i]
+		} else {
+			c.currentBets[i] = 0
 		}
-		prev := c.currentBets[i]
-		c.currentBets[i] = bet
+	}
+	// Pass 2: render or animate each seat's bet.
+	for i := 0; i < model.MaxTableSize; i++ {
+		bet := c.currentBets[i]
+		prev := prevBets[i]
 		betDiv := c.document.Call("getElementById", fmt.Sprintf("player_bet_%d", i))
 		if bet <= 0 {
 			c.betAnimGen[i]++
@@ -1891,17 +2032,22 @@ type stackSnap struct {
 }
 
 func (c *Client) launchFlyingNodeTo(node js.Value, fromLeft, fromTop, fw, fh, toLeft, toTop float64, zIndex, durationMs int, autoRemove bool, onDone func()) js.Value {
+	scale := c.tableScale
+	if scale <= 0 {
+		scale = 1.0
+	}
 	node.Call("removeAttribute", "id")
 	node.Set("className", "flying-chips")
 	style := node.Get("style")
 	style.Set("position", "fixed")
 	style.Set("left", fmt.Sprintf("%.1fpx", fromLeft))
 	style.Set("top", fmt.Sprintf("%.1fpx", fromTop))
-	style.Set("width", fmt.Sprintf("%.1fpx", fw))
-	style.Set("height", fmt.Sprintf("%.1fpx", fh))
+	style.Set("width", fmt.Sprintf("%.1fpx", fw/scale))
+	style.Set("height", fmt.Sprintf("%.1fpx", fh/scale))
+	style.Set("transformOrigin", "top left")
 	style.Set("zIndex", strconv.Itoa(500+zIndex))
 	style.Set("transition", fmt.Sprintf("transform %dms cubic-bezier(0.22, 0.04, 0.22, 1)", durationMs))
-	style.Set("transform", "translate3d(0px, 0px, 0px)")
+	style.Set("transform", fmt.Sprintf("translate3d(0px, 0px, 0px) scale(%.4f)", scale))
 	style.Set("opacity", "1")
 	c.document.Get("body").Call("appendChild", node)
 
@@ -1909,11 +2055,14 @@ func (c *Client) launchFlyingNodeTo(node js.Value, fromLeft, fromTop, fw, fh, to
 	dy := toTop - fromTop
 
 	finished := false
+	var onEnd js.Func
 	cleanup := func() {
 		if finished {
 			return
 		}
 		finished = true
+		node.Call("removeEventListener", "transitionend", onEnd)
+		onEnd.Release()
 		if autoRemove {
 			node.Call("remove")
 		}
@@ -1922,10 +2071,8 @@ func (c *Client) launchFlyingNodeTo(node js.Value, fromLeft, fromTop, fw, fh, to
 		}
 	}
 
-	var onEnd js.Func
 	onEnd = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
 		cleanup()
-		onEnd.Release()
 		return nil
 	})
 	node.Call("addEventListener", "transitionend", onEnd)
@@ -1933,7 +2080,7 @@ func (c *Client) launchFlyingNodeTo(node js.Value, fromLeft, fromTop, fw, fh, to
 	var raf1, raf2 js.Func
 	raf1 = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
 		raf2 = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
-			style.Set("transform", fmt.Sprintf("translate3d(%.1fpx, %.1fpx, 0px)", dx, dy))
+			style.Set("transform", fmt.Sprintf("translate3d(%.1fpx, %.1fpx, 0px) scale(%.4f)", dx, dy, scale))
 			raf2.Release()
 			return nil
 		})
@@ -2035,27 +2182,33 @@ func (c *Client) seatChipPoint(seatIdx int, fracToBet float64) (float64, float64
 	return seatCX + (betCX-seatCX)*fracToBet, seatCY + (betCY-seatCY)*fracToBet, true
 }
 
-// buildSynthClusterSnaps builds detached stack elements for amount centered at (cx, cy).
+// buildSynthClusterSnaps builds detached stack elements for amount centered at (cx, cy)
+// in viewport-scaled coordinates matching tableScale.
 func (c *Client) buildSynthClusterSnaps(amount int, cx, cy float64) []stackSnap {
 	cluster := model.PlanChipCluster(amount, c.tableTotalChips())
 	if len(cluster.Stacks) == 0 {
 		return nil
 	}
-	originLeft := cx - float64(cluster.Width)/2
-	originBottom := cy + float64(cluster.Height)/2
+	scale := c.tableScale
+	if scale <= 0 {
+		scale = 1.0
+	}
+	originLeft := cx - float64(cluster.Width)*scale/2
+	originBottom := cy + float64(cluster.Height)*scale/2
+	colW := 28.0 * scale
 	snaps := make([]stackSnap, 0, len(cluster.Stacks))
 	for _, st := range cluster.Stacks {
 		colEl := c.buildChipStackCol(st.Colors)
-		colH := float64(28 + (len(st.Colors)-1)*3)
-		l := originLeft + float64(st.X)
-		t := originBottom - float64(st.Y) - colH
+		colH := float64(28+(len(st.Colors)-1)*3) * scale
+		l := originLeft + float64(st.X)*scale
+		t := originBottom - float64(st.Y)*scale - colH
 		snaps = append(snaps, stackSnap{
 			cloneEl: colEl,
 			left:    l,
 			top:     t,
-			w:       28,
+			w:       colW,
 			h:       colH,
-			relX:    (l + 14) - cx,
+			relX:    (l + colW/2) - cx,
 			relY:    (t + colH/2) - cy,
 			zIndex:  st.Z,
 		})
@@ -2501,6 +2654,9 @@ func (c *Client) handleTableUpdate(action tableserver.TableAction) {
 		sp.BuyIn = buyIn
 		c.table.Table.Players[action.Seat] = sp
 		c.currentFunds[action.Seat] = action.Amount
+		if action.Seat >= 0 && action.Seat < model.MaxTableSize {
+			c.fundsRev[action.Seat]++
+		}
 		delete(c.table.Table.Standers, action.PlayerName)
 		if c.player != nil && action.PlayerName == c.player.Name {
 			c.myFunds = action.Amount
@@ -2538,6 +2694,9 @@ func (c *Client) handleTableUpdate(action tableserver.TableAction) {
 					sEl.Call("querySelector", ".sit_down_button").Get("classList").Call("remove", "hidden")
 				}
 			}
+		}
+		if action.Seat >= 0 && action.Seat < model.MaxTableSize {
+			c.fundsRev[action.Seat]++
 		}
 		c.removePlayer(action.Seat, !c.sitting)
 		c.refreshLeaderUI()
@@ -2650,6 +2809,7 @@ func (c *Client) handleTableUpdate(action tableserver.TableAction) {
 					c.table.Table.Players[i].BuyIn = 0
 				}
 				c.currentFunds[i] = action.Amount
+				c.fundsRev[i]++
 				seat := c.document.Call("getElementById", fmt.Sprintf("seat_%d", i))
 				chipsDiv := seat.Call("querySelector", ".player_funds")
 				if action.Amount > 0 {
@@ -2689,19 +2849,24 @@ func (c *Client) handleStateUpdate(stateUpdate tableserver.StateUpdate) {
 	}
 	if stateUpdate.PlayStopped {
 		c.handGen++
+		c.sweepGen++
 		c.sweepingToPot = false
 		c.pendingPot = nil
+		c.pendingPotFunds = nil
 		c.table.Playing = false
 		c.table.Paused = false
 		c.boardCount = 0
+		c.currentBet = 0
 		c.pendingStand = false
 		c.setShowCardsVisible(false)
+		c.hideAllBetTimers()
 		c.stopBlindTimer()
 		c.activeSeats = make(map[int]bool)
 		c.clearAllSeatCards()
 		c.clearActiveTurn()
 		c.clearWinnerHighlights()
 		c.clearActionBadges(false)
+		c.clearAllBetsDOM()
 		for i := 0; i < model.MaxTableSize; i++ {
 			c.setSeatStandingPending(i, false)
 		}
@@ -2849,17 +3014,27 @@ func (c *Client) removePlayer(s int, showButton bool) {
 
 func (c *Client) renderFullTable(table tableserver.SerializableTable) {
 	c.handGen++
+	c.sweepGen++
 	c.sweepingToPot = false
 	c.pendingPot = nil
+	c.pendingPotFunds = nil
+	c.renderedPotAmounts = nil
+	c.renderedPotTableTotal = 0
 	c.sitting = false
 	c.pendingStand = false
 	c.boardCount = 0
+	c.currentBet = 0
+	for i := 0; i < model.MaxTableSize; i++ {
+		c.fundsRev[i]++
+	}
 	c.setShowCardsVisible(false)
+	c.hideAllBetTimers()
 	c.activeSeats = make(map[int]bool)
 	c.clearAllSeatCards()
 	c.clearActiveTurn()
 	c.clearWinnerHighlights()
 	c.clearActionBadges(false)
+	c.clearAllBetsDOM()
 	c.removeDealerChip()
 	c.document.Call("getElementById", "community_cards").Set("textContent", "")
 	c.document.Call("getElementById", "player_hand").Set("textContent", "")
@@ -2875,6 +3050,7 @@ func (c *Client) renderFullTable(table tableserver.SerializableTable) {
 		}
 	}
 
+	activeHand := table.Playing && table.Table.Hand != nil && !table.Table.Hand.HandDone
 	bets := make([]int, model.MaxTableSize)
 	for i, player := range table.Table.Players {
 		seatIndex := i
@@ -2890,7 +3066,9 @@ func (c *Client) renderFullTable(table tableserver.SerializableTable) {
 		}))
 
 		if player != nil {
-			bets[i] = player.BetAmount
+			if activeHand {
+				bets[i] = player.BetAmount
+			}
 			c.currentFunds[i] = player.Funds
 			nameplate.Get("classList").Call("remove", "empty")
 			playerName.Set("textContent", player.Name)
@@ -2904,7 +3082,7 @@ func (c *Client) renderFullTable(table tableserver.SerializableTable) {
 				c.myFunds = player.Funds
 				c.pendingStand = player.WantToStandUp
 				nameplate.Get("classList").Call("add", "current-player")
-				if len(player.Hole) > 0 {
+				if activeHand && len(player.Hole) > 0 {
 					c.renderHoleCards(player.Hole)
 				}
 			}
@@ -2923,10 +3101,13 @@ func (c *Client) renderFullTable(table tableserver.SerializableTable) {
 		}
 	}
 
-	c.renderBets(bets, false)
-	if table.Table.Hand != nil {
-		c.renderCommunityCards(table.Table.Hand.Board)
+	if activeHand {
+		for i := 0; i < model.MaxTableSize; i++ {
+			c.currentBets[i] = bets[i]
+		}
 		c.renderPot(table.Table.Hand.Pot)
+		c.renderBets(bets, false)
+		c.renderCommunityCards(table.Table.Hand.Board)
 		if table.Table.Hand.Round != nil {
 			c.currentBet = table.Table.Hand.Round.CurrentBet
 		}
@@ -2935,16 +3116,15 @@ func (c *Client) renderFullTable(table tableserver.SerializableTable) {
 				c.activeSeats[seatIdx] = true
 				c.renderSeatCardBacks(seatIdx)
 			}
-			if table.Playing {
-				for i, p := range table.Table.Players {
-					if p != nil && !c.activeSeats[i] {
-						c.setSeatFolded(i, true)
-					}
+			for i, p := range table.Table.Players {
+				if p != nil && !c.activeSeats[i] {
+					c.setSeatFolded(i, true)
 				}
 			}
 		}
 	} else {
 		c.renderPot(model.Pot{})
+		c.renderBets(bets, false)
 	}
 	if table.Playing && table.Table.DealerIndex >= 0 && table.Table.DealerIndex < model.MaxTableSize {
 		if dealer := table.Table.Players[table.Table.DealerIndex]; dealer != nil {
@@ -3585,10 +3765,35 @@ func (c *Client) buildCardEl(card poker.Card) js.Value {
 
 func (c *Client) renderPot(pot model.Pot) {
 	potDiv := c.document.Call("getElementById", "pot")
-	potDiv.Set("textContent", "")
+	active := pot.ActiveSubPots()
 	total := 0
-	for potIdx, p := range pot.ActiveSubPots() {
+	for _, p := range active {
 		total += p.Pot
+	}
+	// Update c.potTotal BEFORE calling renderChipStack/tableTotalChips so the pot's
+	// own chips are included in the denomination/cluster scale on the very first render.
+	c.potTotal = total
+	tableTotal := c.tableTotalChips()
+
+	// Skip redundant DOM rebuilds (e.g. repeated PotUpdateT across check-arounds or
+	// all-in runout streets) when the rendered sub-pots and table scale are unchanged.
+	if len(active) == len(c.renderedPotAmounts) && tableTotal == c.renderedPotTableTotal && potDiv.Get("childElementCount").Int() == len(active) {
+		same := true
+		for i, p := range active {
+			if c.renderedPotAmounts[i] != p.Pot {
+				same = false
+				break
+			}
+		}
+		if same {
+			return
+		}
+	}
+
+	potDiv.Set("textContent", "")
+	amounts := make([]int, len(active))
+	for potIdx, p := range active {
+		amounts[potIdx] = p.Pot
 		potChipsDiv := c.document.Call("createElement", "div")
 		potChipsDiv.Set("className", "pot-chips")
 		potChipsDiv.Call("setAttribute", "data-pot-index", strconv.Itoa(potIdx))
@@ -3596,7 +3801,8 @@ func (c *Client) renderPot(pot model.Pot) {
 		c.renderChipStack(potChipsDiv, p.Pot)
 		potDiv.Call("appendChild", potChipsDiv)
 	}
-	c.potTotal = total
+	c.renderedPotAmounts = amounts
+	c.renderedPotTableTotal = tableTotal
 }
 
 func (c *Client) renderFunds(funds []int) {

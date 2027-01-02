@@ -713,8 +713,6 @@ func (gw *Gateway) Websocket(w http.ResponseWriter, r *http.Request) {
 			case <-time.After(1500 * time.Millisecond):
 			}
 		}
-		// Drop any buffered updates from before the takeover; writeLoop sends a fresh FullUpdateT immediately.
-		drainStalePlayerUpdates(player)
 	}
 
 	select {
@@ -740,6 +738,9 @@ func (gw *Gateway) Websocket(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeLoop(c *websocket.Conn, player *tableserver.Player, sessionToken string, waitc <-chan struct{}, stop <-chan struct{}) {
+	// Always drop stale buffered updates before taking the FullUpdateT snapshot so
+	// normal browser refreshes and transient disconnects never replay old hands/streets.
+	drainStalePlayerUpdates(player)
 	update, err := player.NewFullUpdate()
 	if err != nil {
 		log.Println(err)

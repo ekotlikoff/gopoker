@@ -43,7 +43,7 @@ func (p Pot) Clone() Pot {
 }
 
 func (hand *Hand) createPots() {
-	if hand.Round.CurrentBet == 0 {
+	if hand.Round.CurrentBet == 0 && len(hand.Round.DeadBets) == 0 {
 		return
 	}
 	playersAscBet := []*Player{}
@@ -55,18 +55,50 @@ func (hand *Hand) createPots() {
 	sort.Slice(playersAscBet, func(i, j int) bool {
 		return playersAscBet[i].BetAmount < playersAscBet[j].BetAmount
 	})
+
+	// Refund any uncalled excess from the unique highest active bettor before slicing pots
+	// so unequal all-ins (e.g. 2k vs 4k) return the uncalled portion immediately instead of
+	// creating a phantom 1-player side pot.
+	if hand.Players.Len() > 1 && len(playersAscBet) > 0 {
+		secondMax := 0
+		if len(playersAscBet) >= 2 {
+			secondMax = playersAscBet[len(playersAscBet)-2].BetAmount
+		}
+		for _, db := range hand.Round.DeadBets {
+			if db > secondMax {
+				secondMax = db
+			}
+		}
+		highest := playersAscBet[len(playersAscBet)-1]
+		if highest.BetAmount > secondMax {
+			excess := highest.BetAmount - secondMax
+			highest.Funds += excess
+			highest.BetAmount -= excess
+		}
+	}
+
 	for i, player := range playersAscBet {
-		if player.AllIn() && player.BetAmount > 0 {
+		if player.BetAmount <= 0 {
+			continue
+		}
+		if player.AllIn() {
 			hand.createSidePot(player, playersAscBet, i)
-		} else if player.BetAmount > 0 {
+		} else {
 			hand.Pot.MainPot.Pot += player.BetAmount
 			hand.Pot.MainPot.Players[player.Name] = struct{}{}
 		}
 		player.BetAmount = 0
 	}
+	for _, db := range hand.Round.DeadBets {
+		if db > 0 {
+			hand.Pot.MainPot.Pot += db
+		}
+	}
+	hand.Round.DeadBets = nil
+
 	hand.Players.Do(func(p any) {
 		player := p.(*Player)
-		if !player.AllIn() {
+		if !player.AllIn() || hand.Players.Len() == 1 {
 			hand.Pot.MainPot.Players[player.Name] = struct{}{}
 		}
 	})
@@ -74,14 +106,27 @@ func (hand *Hand) createPots() {
 }
 
 func (hand *Hand) createSidePot(player *Player, playersAscBet []*Player, i int) {
-	// Take bet amt out of everyone's funds, add to mainpot, move mainpot
-	// to a sidepot, and create a new mainpot
-	hand.Pot.MainPot.Pot += player.BetAmount
+	// Take up to player's all-in cap from every contributor (active and folded on this street),
+	// add to mainpot, move mainpot into SidePots, and create a fresh mainpot.
+	capAmt := player.BetAmount
+	hand.Pot.MainPot.Pot += capAmt
 	hand.Pot.MainPot.Players[player.Name] = struct{}{}
 	for _, p := range playersAscBet[i+1:] {
-		p.BetAmount -= player.BetAmount
+		take := capAmt
+		if p.BetAmount < take {
+			take = p.BetAmount
+		}
+		p.BetAmount -= take
 		hand.Pot.MainPot.Players[p.Name] = struct{}{}
-		hand.Pot.MainPot.Pot += player.BetAmount
+		hand.Pot.MainPot.Pot += take
+	}
+	for j := range hand.Round.DeadBets {
+		take := capAmt
+		if hand.Round.DeadBets[j] < take {
+			take = hand.Round.DeadBets[j]
+		}
+		hand.Round.DeadBets[j] -= take
+		hand.Pot.MainPot.Pot += take
 	}
 	hand.Pot.SidePots = append(hand.Pot.SidePots, hand.Pot.MainPot)
 	hand.Pot.MainPot = SubPot{make(map[string]struct{}), 0}
@@ -119,10 +164,12 @@ func (hand *Hand) getPlayerRanking() [][]*Player {
 	return playerRanking
 }
 
-// ActiveSubPots returns all non-empty sub-pots in the exact order that
-// distributePots assigns Winner.PotIndex (0, 1, 2, ...).
+// ActiveSubPots returns all non-empty sub-pots in stable chronological order
+// (oldest side pots first, active main pot last), matching Winner.PotIndex (0, 1, 2, ...).
 func (p Pot) ActiveSubPots() []SubPot {
-	all := append([]SubPot{p.MainPot}, p.SidePots...)
+	all := make([]SubPot, 0, len(p.SidePots)+1)
+	all = append(all, p.SidePots...)
+	all = append(all, p.MainPot)
 	out := make([]SubPot, 0, len(all))
 	for _, sp := range all {
 		if sp.Pot > 0 {
@@ -144,10 +191,11 @@ func (hand *Hand) distributePots(playerRanking [][]*Player) []Winner {
 			}
 			if len(winners) > 0 {
 				minWinnings := pot.Pot / len(winners)
+				rem := pot.Pot % len(winners)
 				for i, p := range winners {
 					winnings := minWinnings
-					if i == len(winners)-1 {
-						winnings = pot.Pot
+					if i < rem {
+						winnings++
 					}
 					pot.Pot -= winnings
 					p.Funds += winnings

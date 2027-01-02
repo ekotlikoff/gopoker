@@ -160,3 +160,184 @@ func TestActiveSubPotsMatchesDistributePotIndex(t *testing.T) {
 	}
 }
 
+func TestBettingDoneNotPrematureBeforeCallerMatchesAllIn(t *testing.T) {
+	tbl := NewTableWithConfig(TableConfig{MinBet: 20, DefaultFunds: 2000})
+	alice := NewPlayerWithFunds("Alice", 4000)
+	bob := NewPlayerWithFunds("Bob", 2000)
+	if err := tbl.SitDown(alice, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.SitDown(bob, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.NewHand(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.StartHand(); err != nil {
+		t.Fatal(err)
+	}
+	// Make the 2000-chip player shove all-in first (or call/shove depending on turn).
+	first := RingToPlayer(tbl.Hand.Round.BetTurn)
+	if first.Name == "Alice" {
+		if err := tbl.Hand.PlayerAction(alice, RoundAction{Call, 20}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tbl.Hand.PlayerAction(bob, RoundAction{AllIn, 0}, true); err != nil {
+		t.Fatal(err)
+	}
+	if tbl.BettingDone() {
+		t.Fatalf("BettingDone must stay false while Alice has not yet matched Bob's all-in (prevents hole-card leak)")
+	}
+	if err := tbl.Hand.PlayerAction(alice, RoundAction{Call, 2000}, true); err != nil {
+		t.Fatal(err)
+	}
+	if !tbl.BettingDone() {
+		t.Fatalf("expected BettingDone to be true after Alice calls Bob's all-in")
+	}
+}
+
+func TestUncalledExcessAllInRefundedImmediately(t *testing.T) {
+	tbl := NewTableWithConfig(TableConfig{MinBet: 20, DefaultFunds: 2000})
+	alice := NewPlayerWithFunds("Alice", 4000)
+	bob := NewPlayerWithFunds("Bob", 2000)
+	if err := tbl.SitDown(alice, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.SitDown(bob, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.NewHand(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.StartHand(); err != nil {
+		t.Fatal(err)
+	}
+
+	first := RingToPlayer(tbl.Hand.Round.BetTurn)
+	second := bob
+	if first == bob {
+		second = alice
+	}
+	if err := tbl.Hand.PlayerAction(first, RoundAction{AllIn, 0}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.Hand.PlayerAction(second, RoundAction{AllIn, 0}, true); err != nil {
+		t.Fatal(err)
+	}
+
+	active := tbl.Hand.Pot.ActiveSubPots()
+	if len(active) != 1 || active[0].Pot != 4000 {
+		t.Fatalf("expected single $4000 contested pot after 2k vs 4k all-in, got %+v", active)
+	}
+	if alice.Funds != 2000 {
+		t.Fatalf("expected Alice's uncalled $2000 excess to be refunded immediately, got Funds=%d", alice.Funds)
+	}
+	if bob.Funds != 0 {
+		t.Fatalf("expected Bob to have $0 behind, got %d", bob.Funds)
+	}
+}
+
+func TestFoldedDeadStreetBetSlicedAroundAllInCap(t *testing.T) {
+	tbl := NewTableWithConfig(TableConfig{MinBet: 20, DefaultFunds: 1000})
+	a := NewPlayerWithFunds("A", 200)
+	b := NewPlayerWithFunds("B", 1000)
+	c := NewPlayerWithFunds("C", 1000)
+	_ = tbl.SitDown(a, 0)
+	_ = tbl.SitDown(b, 1)
+	_ = tbl.SitDown(c, 2)
+	if err := tbl.NewHand(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.StartHand(); err != nil {
+		t.Fatal(err)
+	}
+	// Reset bets cleanly to construct the exact 3-way scenario:
+	// A ($200 all-in), B raises to $500, C raises to $900, B folds.
+	a.Funds, a.BetAmount = 0, 200
+	b.Funds, b.BetAmount = 500, 500
+	c.Funds, c.BetAmount = 100, 900
+	tbl.Hand.Round.CurrentBet = 900
+	tbl.Hand.Pot = Pot{MainPot: SubPot{Players: map[string]struct{}{}}}
+	// Position BetTurn on B and fold B.
+	for i := 0; i < 3; i++ {
+		if RingToPlayer(tbl.Hand.Round.BetTurn) == b {
+			break
+		}
+		tbl.Hand.Round.BetTurn = tbl.Hand.Round.BetTurn.Next()
+	}
+	tbl.Hand.playerFold()
+	tbl.Hand.createPots()
+
+	active := tbl.Hand.Pot.ActiveSubPots()
+	if len(active) != 2 {
+		t.Fatalf("expected 2 sub-pots (main $600 + side $600), got %+v", active)
+	}
+	if active[0].Pot != 600 {
+		t.Fatalf("expected A's eligible main pot to be $600 (capped at $200 each), got %d", active[0].Pot)
+	}
+	if active[1].Pot != 600 {
+		t.Fatalf("expected C's side pot (C $300 + B dead $300) to be $600, got %d", active[1].Pot)
+	}
+	if c.Funds != 500 {
+		t.Fatalf("expected C's uncalled $400 excess above B's $500 to be refunded (100+400=500), got %d", c.Funds)
+	}
+}
+
+func TestActiveSubPotsChronologicalOrdering(t *testing.T) {
+	pot := Pot{
+		SidePots: []SubPot{{Pot: 600}},
+		MainPot:  SubPot{Pot: 300},
+	}
+	active := pot.ActiveSubPots()
+	if len(active) != 2 || active[0].Pot != 600 || active[1].Pot != 300 {
+		t.Fatalf("expected oldest contested pot (SidePots[0]=$600) at index 0 and newer MainPot ($300) at index 1, got %+v", active)
+	}
+}
+
+func TestRebuyClearsWantToStandUpAfterBust(t *testing.T) {
+	tbl := NewTableWithConfig(TableConfig{MinBet: 20, DefaultFunds: 2000, AllowRebuy: true})
+	alice := NewPlayerWithFunds("Alice", 200)
+	if err := tbl.SitDown(alice, 0); err != nil {
+		t.Fatal(err)
+	}
+	alice.Funds = 0
+	alice.WantToStandUp = true // Set by FinishHand when Alice busted
+	funds, err := tbl.RebuyPlayer("Alice", true)
+	if err != nil {
+		t.Fatalf("expected RebuyPlayer to succeed, got %v", err)
+	}
+	if funds != 2000 {
+		t.Fatalf("expected funds=2000, got %d", funds)
+	}
+	if alice.WantToStandUp {
+		t.Fatalf("expected WantToStandUp to be cleared after rebuy")
+	}
+	standers := tbl.HandleStanders()
+	if len(standers) != 0 {
+		t.Fatalf("expected Alice to stay seated after rebuying, got standers=%v", standers)
+	}
+}
+
+func TestThreeWaySplitOddChipsDistributedOneEach(t *testing.T) {
+	p1 := NewPlayerWithFunds("P1", 0)
+	p2 := NewPlayerWithFunds("P2", 0)
+	p3 := NewPlayerWithFunds("P3", 0)
+	hand := &Hand{
+		Pot: Pot{
+			MainPot: SubPot{
+				Pot:     101,
+				Players: map[string]struct{}{"P1": {}, "P2": {}, "P3": {}},
+			},
+		},
+	}
+	winners := hand.distributePots([][]*Player{{p1, p2, p3}})
+	if len(winners) != 3 {
+		t.Fatalf("expected 3 winners, got %d", len(winners))
+	}
+	if winners[0].Winnings != 34 || winners[1].Winnings != 34 || winners[2].Winnings != 33 {
+		t.Fatalf("expected [34, 34, 33] split for $101, got [%d, %d, %d]", winners[0].Winnings, winners[1].Winnings, winners[2].Winnings)
+	}
+}
+
+
